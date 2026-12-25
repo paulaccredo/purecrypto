@@ -415,6 +415,12 @@ token! {
 }
 
 token! {
+    /// `avx512f,avx512vl`.
+    #[cfg(target_arch = "x86_64")]
+    Avx512Vl = avx512f, avx512vl
+}
+
+token! {
     /// FEAT_SHA3, the aarch64 Keccak instructions.
     #[cfg(target_arch = "aarch64")]
     Sha3 = sha3

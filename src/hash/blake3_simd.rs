@@ -33,20 +33,20 @@ pub(super) const DEGREE16: usize = 16;
 
 /// Whether the AVX-512 BLAKE3 backend is available on this CPU.
 #[cfg(target_arch = "x86_64")]
-pub(super) fn supported16() -> bool {
-    !crate::ct::force_portable() && crate::cpu::avx512f()
+pub(super) fn detect16() -> Option<crate::cpu::Avx512f> {
+    crate::cpu::Avx512f::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Whether the 8-lane kernels can use AVX-512VL's rotations.
 #[cfg(target_arch = "x86_64")]
-fn supported_vl() -> bool {
-    supported16() && crate::cpu::avx512vl()
+fn detect_vl() -> Option<crate::cpu::Avx512Vl> {
+    crate::cpu::Avx512Vl::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Whether the AVX2 BLAKE3 backend is available on this CPU.
 #[cfg(target_arch = "x86_64")]
-pub(super) fn supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::avx2()
+pub(super) fn detect() -> Option<crate::cpu::Avx2> {
+    crate::cpu::Avx2::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Compresses `out.len()` (1..=16) consecutive full 1024-byte chunks in
@@ -55,23 +55,18 @@ pub(super) fn supported() -> bool {
 /// `input` is exactly `out.len() * CHUNK_LEN` bytes; chunk `k` uses counter
 /// `counter_base + k`, and `out[k]` receives its chaining value.
 ///
-/// Callers are expected to have checked [`supported16`]; this re-checks the
-/// (cached) CPU feature flag and panics rather than executing the kernel on a
-/// CPU without AVX-512F, so the function is safe to call unconditionally.
+/// `cpu` proves that the CPU has the instructions, so the call is safe.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn hash_chunks16(
+    _cpu: crate::cpu::Avx512f,
     input: &[u8],
     key: &[u32; 8],
     counter_base: u64,
     flags: u32,
     out: &mut [[u32; 8]],
 ) {
-    assert!(
-        supported16(),
-        "blake3 hash_chunks16 called on a CPU without AVX-512F; check supported16() first"
-    );
     assert!((1..=DEGREE16).contains(&out.len()) && input.len() == out.len() * CHUNK_LEN);
-    // SAFETY: `supported16()` just confirmed AVX-512F on this CPU, and the
+    // SAFETY: `_cpu` proves AVX-512F, and the
     // assert above pins `input` to the `out.len()` chunks the kernel reads.
     unsafe { avx512::hash_many::<true>(input.as_ptr(), key, counter_base, flags, out) }
 }
@@ -81,11 +76,13 @@ pub(super) fn hash_chunks16(
 ///
 /// Same CPU-feature contract as [`hash_chunks16`].
 #[cfg(target_arch = "x86_64")]
-pub(super) fn hash_parents16(cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: &mut [[u32; 8]]) {
-    assert!(
-        supported16(),
-        "blake3 hash_parents16 called on a CPU without AVX-512F; check supported16() first"
-    );
+pub(super) fn hash_parents16(
+    _cpu: crate::cpu::Avx512f,
+    cvs: &[[u32; 8]],
+    key: &[u32; 8],
+    flags: u32,
+    out: &mut [[u32; 8]],
+) {
     assert!((1..=DEGREE16).contains(&out.len()) && cvs.len() == 2 * out.len());
     // SAFETY: as in `hash_chunks16`; `cvs` is `out.len()` 64-byte parent
     // blocks, laid out as the kernel reads them (see `hash_many`).
@@ -100,6 +97,7 @@ pub(super) fn hash_parents16(cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: 
 /// Same CPU-feature contract as [`hash_chunks16`].
 #[cfg(target_arch = "x86_64")]
 pub(super) fn xof16(
+    _cpu: crate::cpu::Avx512f,
     cv: &[u32; 8],
     block: &[u32; 16],
     counter: u64,
@@ -107,12 +105,8 @@ pub(super) fn xof16(
     flags: u32,
     out: &mut [u8],
 ) {
-    assert!(
-        supported16(),
-        "blake3 xof16 called on a CPU without AVX-512F; check supported16() first"
-    );
     assert!(out.len().is_multiple_of(64) && (1..=DEGREE16).contains(&(out.len() / 64)));
-    // SAFETY: `supported16()` just confirmed AVX-512F on this CPU, and the
+    // SAFETY: `_cpu` proves AVX-512F, and the
     // assert above sizes `out` to the blocks the kernel writes.
     unsafe { avx512::xof_many(cv, block, counter, block_len, flags, out) }
 }
@@ -121,6 +115,7 @@ pub(super) fn xof16(
 /// the CPU has them). Same CPU-feature contract as [`hash_chunks8`].
 #[cfg(target_arch = "x86_64")]
 pub(super) fn xof8(
+    cpu: crate::cpu::Avx2,
     cv: &[u32; 8],
     block: &[u32; 16],
     counter: u64,
@@ -128,12 +123,13 @@ pub(super) fn xof8(
     flags: u32,
     out: &mut [u8],
 ) {
-    xof8_impl(supported_vl(), cv, block, counter, block_len, flags, out)
+    xof8_impl(cpu, detect_vl(), cv, block, counter, block_len, flags, out)
 }
 
 /// [`xof8`] without AVX-512VL, as [`hash_chunks8_no_vl`].
 #[cfg(all(test, feature = "std", target_arch = "x86_64"))]
 pub(super) fn xof8_no_vl(
+    cpu: crate::cpu::Avx2,
     cv: &[u32; 8],
     block: &[u32; 16],
     counter: u64,
@@ -141,13 +137,15 @@ pub(super) fn xof8_no_vl(
     flags: u32,
     out: &mut [u8],
 ) {
-    xof8_impl(false, cv, block, counter, block_len, flags, out)
+    xof8_impl(cpu, None, cv, block, counter, block_len, flags, out)
 }
 
 /// [`xof8`], with `vl` choosing the AVX-512VL build.
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)] // Two CPU tokens and the XOF inputs.
 fn xof8_impl(
-    vl: bool,
+    _cpu: crate::cpu::Avx2,
+    vl: Option<crate::cpu::Avx512Vl>,
     cv: &[u32; 8],
     block: &[u32; 16],
     counter: u64,
@@ -155,16 +153,11 @@ fn xof8_impl(
     flags: u32,
     out: &mut [u8],
 ) {
-    assert!(
-        supported(),
-        "blake3 xof8 called on a CPU without AVX2; check supported() first"
-    );
-    assert!(!vl || supported_vl());
     assert!(out.len().is_multiple_of(64) && (1..=DEGREE).contains(&(out.len() / 64)));
-    // SAFETY: the asserts just confirmed AVX2, and AVX-512F/VL when `vl`, on
-    // this CPU, and size `out` to the blocks the kernel writes.
+    // SAFETY: `_cpu` proves AVX2 and `vl`, when present, AVX-512F/VL. The
+    // asserts size `out` to the blocks the kernel writes.
     unsafe {
-        if vl {
+        if vl.is_some() {
             avx2::xof_many_vl(cv, block, counter, block_len, flags, out)
         } else {
             avx2::xof_many(cv, block, counter, block_len, flags, out)
@@ -176,72 +169,75 @@ fn xof8_impl(
 /// parallel with AVX2 (with AVX-512VL's rotations where the CPU has them).
 /// Same contract as [`hash_chunks16`], eight lanes wide.
 ///
-/// Callers are expected to have checked [`supported`]; this re-checks the
-/// (cached) CPU feature flag and panics rather than executing the kernel on a
-/// CPU without AVX2, so the function is safe to call unconditionally.
+/// `cpu` proves that the CPU has the instructions, so the call is safe.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn hash_chunks8(
+    cpu: crate::cpu::Avx2,
     input: &[u8],
     key: &[u32; 8],
     counter_base: u64,
     flags: u32,
     out: &mut [[u32; 8]],
 ) {
-    chunks8(supported_vl(), input, key, counter_base, flags, out)
+    chunks8(cpu, detect_vl(), input, key, counter_base, flags, out)
 }
 
 /// Compresses `out.len()` (1..=8) parent nodes in parallel with AVX2 (with
 /// AVX-512VL's rotations where the CPU has them). Same contract as
 /// [`hash_parents16`], eight lanes wide.
 #[cfg(target_arch = "x86_64")]
-pub(super) fn hash_parents8(cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: &mut [[u32; 8]]) {
-    parents8(supported_vl(), cvs, key, flags, out)
+pub(super) fn hash_parents8(
+    cpu: crate::cpu::Avx2,
+    cvs: &[[u32; 8]],
+    key: &[u32; 8],
+    flags: u32,
+    out: &mut [[u32; 8]],
+) {
+    parents8(cpu, detect_vl(), cvs, key, flags, out)
 }
 
 /// [`hash_chunks8`] without AVX-512VL, so an AVX-512 host still tests the
 /// plain AVX2 kernel.
 #[cfg(all(test, feature = "std", target_arch = "x86_64"))]
 pub(super) fn hash_chunks8_no_vl(
+    cpu: crate::cpu::Avx2,
     input: &[u8],
     key: &[u32; 8],
     counter_base: u64,
     flags: u32,
     out: &mut [[u32; 8]],
 ) {
-    chunks8(false, input, key, counter_base, flags, out)
+    chunks8(cpu, None, input, key, counter_base, flags, out)
 }
 
 /// [`hash_parents8`] without AVX-512VL, as [`hash_chunks8_no_vl`].
 #[cfg(all(test, feature = "std", target_arch = "x86_64"))]
 pub(super) fn hash_parents8_no_vl(
+    cpu: crate::cpu::Avx2,
     cvs: &[[u32; 8]],
     key: &[u32; 8],
     flags: u32,
     out: &mut [[u32; 8]],
 ) {
-    parents8(false, cvs, key, flags, out)
+    parents8(cpu, None, cvs, key, flags, out)
 }
 
 /// [`hash_chunks8`], with `vl` choosing the AVX-512VL build.
 #[cfg(target_arch = "x86_64")]
 fn chunks8(
-    vl: bool,
+    _cpu: crate::cpu::Avx2,
+    vl: Option<crate::cpu::Avx512Vl>,
     input: &[u8],
     key: &[u32; 8],
     counter_base: u64,
     flags: u32,
     out: &mut [[u32; 8]],
 ) {
-    assert!(
-        supported(),
-        "blake3 hash_chunks8 called on a CPU without AVX2; check supported() first"
-    );
-    assert!(!vl || supported_vl());
     assert!((1..=DEGREE).contains(&out.len()) && input.len() == out.len() * CHUNK_LEN);
-    // SAFETY: the asserts just confirmed AVX2, and AVX-512F/VL when `vl`, on
-    // this CPU, and pin `input` to the `out.len()` chunks the kernel reads.
+    // SAFETY: `_cpu` proves AVX2 and `vl`, when present, AVX-512F/VL. The
+    // asserts pin `input` to the `out.len()` chunks the kernel reads.
     unsafe {
-        if vl {
+        if vl.is_some() {
             avx2::hash_many_vl::<true>(input.as_ptr(), key, counter_base, flags, out)
         } else {
             avx2::hash_many::<true>(input.as_ptr(), key, counter_base, flags, out)
@@ -251,17 +247,19 @@ fn chunks8(
 
 /// [`hash_parents8`], with `vl` choosing the AVX-512VL build.
 #[cfg(target_arch = "x86_64")]
-fn parents8(vl: bool, cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: &mut [[u32; 8]]) {
-    assert!(
-        supported(),
-        "blake3 hash_parents8 called on a CPU without AVX2; check supported() first"
-    );
-    assert!(!vl || supported_vl());
+fn parents8(
+    _cpu: crate::cpu::Avx2,
+    vl: Option<crate::cpu::Avx512Vl>,
+    cvs: &[[u32; 8]],
+    key: &[u32; 8],
+    flags: u32,
+    out: &mut [[u32; 8]],
+) {
     assert!((1..=DEGREE).contains(&out.len()) && cvs.len() == 2 * out.len());
     // SAFETY: as in `chunks8`; `cvs` is `out.len()` 64-byte parent blocks,
     // laid out as the kernel reads them (see `avx512::hash_many`).
     unsafe {
-        if vl {
+        if vl.is_some() {
             avx2::hash_many_vl::<false>(cvs.as_ptr().cast(), key, 0, flags | PARENT, out)
         } else {
             avx2::hash_many::<false>(cvs.as_ptr().cast(), key, 0, flags | PARENT, out)

@@ -16,7 +16,7 @@
 //! recompute the last real input and are dropped). Only full chunks are
 //! vectorised (every block is 64 bytes, `CHUNK_START` on block 0 and
 //! `CHUNK_END` on block 15); partial chunks and the XOF stay on the scalar
-//! path. [`supported`] checks [`crate::cpu::neon`] (NEON is not baseline on
+//! path. [`detect`] checks [`crate::cpu::neon`] (NEON is not baseline on
 //! every aarch64 target) and honours the constant-time harness's
 //! force-portable switch; every entry point is reached only after it.
 //! The module is compiled only for targets that enable `neon` (a soft-float
@@ -31,8 +31,8 @@ use core::arch::aarch64::*;
 pub(super) const DEGREE: usize = 4;
 
 /// Whether the NEON BLAKE3 backend is to be used on this CPU.
-pub(super) fn supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::neon()
+pub(super) fn detect() -> Option<crate::cpu::Neon> {
+    crate::cpu::Neon::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Compresses `out.len()` (1..=4) consecutive full 1024-byte chunks in
@@ -41,6 +41,7 @@ pub(super) fn supported() -> bool {
 /// `input` is exactly `out.len() * CHUNK_LEN` bytes; chunk `k` uses counter
 /// `counter_base + k`, and `out[k]` receives its chaining value.
 pub(super) fn hash_chunks4(
+    _cpu: crate::cpu::Neon,
     input: &[u8],
     key: &[u32; 8],
     counter_base: u64,
@@ -48,14 +49,20 @@ pub(super) fn hash_chunks4(
     out: &mut [[u32; 8]],
 ) {
     assert!((1..=DEGREE).contains(&out.len()) && input.len() == out.len() * CHUNK_LEN);
-    // SAFETY: callers reach this only after `supported()` established NEON, and the assert above pins
+    // SAFETY: `_cpu` proves NEON, and the assert above pins
     // `input` to the `out.len()` chunks the kernel reads.
     unsafe { neon::hash_many::<true>(input.as_ptr(), key, counter_base, flags, out) }
 }
 
 /// Compresses `out.len()` (1..=4) parent nodes in parallel: `out[k]` is the
 /// parent of `cvs[2k]` and `cvs[2k + 1]`.
-pub(super) fn hash_parents4(cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: &mut [[u32; 8]]) {
+pub(super) fn hash_parents4(
+    _cpu: crate::cpu::Neon,
+    cvs: &[[u32; 8]],
+    key: &[u32; 8],
+    flags: u32,
+    out: &mut [[u32; 8]],
+) {
     assert!((1..=DEGREE).contains(&out.len()) && cvs.len() == 2 * out.len());
     // SAFETY: as in `hash_chunks4`; `cvs` is `out.len()` 64-byte parent
     // blocks, laid out as the kernel reads them (see `hash_many`).
@@ -67,6 +74,7 @@ pub(super) fn hash_parents4(cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: &
 /// at counter `counter + k`, all 16 words, little-endian. `flags` must
 /// already carry `ROOT`.
 pub(super) fn xof4(
+    _cpu: crate::cpu::Neon,
     cv: &[u32; 8],
     block: &[u32; 16],
     counter: u64,
@@ -75,7 +83,7 @@ pub(super) fn xof4(
     out: &mut [u8],
 ) {
     assert!(out.len().is_multiple_of(64) && (1..=DEGREE).contains(&(out.len() / 64)));
-    // SAFETY: callers reach this only after `supported()` established NEON, and the assert above sizes
+    // SAFETY: `_cpu` proves NEON, and the assert above sizes
     // `out` to the blocks the kernel writes.
     unsafe { neon::xof_many(cv, block, counter, block_len, flags, out) }
 }

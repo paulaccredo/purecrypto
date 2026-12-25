@@ -325,11 +325,11 @@ fn simd_lanes(left: usize) -> usize {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        use super::blake3_simd::{DEGREE, DEGREE16, supported, supported16};
-        if supported16() && (left > DEGREE || !supported()) {
+        use super::blake3_simd::{DEGREE, DEGREE16, detect, detect16};
+        if detect16().is_some() && (left > DEGREE || detect().is_none()) {
             return left.min(DEGREE16);
         }
-        if supported() {
+        if detect().is_some() {
             return left.min(DEGREE);
         }
     }
@@ -340,8 +340,8 @@ fn simd_lanes(left: usize) -> usize {
         target_endian = "little"
     ))]
     {
-        use super::blake3_neon::{DEGREE, supported};
-        if supported() {
+        use super::blake3_neon::{DEGREE, detect};
+        if detect().is_some() {
             return left.min(DEGREE);
         }
     }
@@ -351,11 +351,13 @@ fn simd_lanes(left: usize) -> usize {
 /// One kernel pass over the `out.len()` chunks [`simd_lanes`] chose.
 #[cfg(target_arch = "x86_64")]
 fn simd_chunks(input: &[u8], key: &[u32; 8], base: u64, flags: u32, out: &mut [[u32; 8]]) {
-    use super::blake3_simd::{DEGREE, hash_chunks8, hash_chunks16, supported};
-    if out.len() > DEGREE || !supported() {
-        hash_chunks16(input, key, base, flags, out);
-    } else {
-        hash_chunks8(input, key, base, flags, out);
+    use super::blake3_simd::{DEGREE, detect, detect16, hash_chunks8, hash_chunks16};
+    match detect() {
+        Some(cpu) if out.len() <= DEGREE => hash_chunks8(cpu, input, key, base, flags, out),
+        _ => {
+            let cpu = detect16().expect("simd_lanes chose a kernel this CPU has");
+            hash_chunks16(cpu, input, key, base, flags, out)
+        }
     }
 }
 
@@ -370,22 +372,28 @@ fn simd_xof(
     flags: u32,
     out: &mut [u8],
 ) {
-    use super::blake3_simd::{DEGREE, supported, xof8, xof16};
-    if out.len() / BLOCK_LEN > DEGREE || !supported() {
-        xof16(cv, block, counter, block_len, flags, out);
-    } else {
-        xof8(cv, block, counter, block_len, flags, out);
+    use super::blake3_simd::{DEGREE, detect, detect16, xof8, xof16};
+    match detect() {
+        Some(cpu) if out.len() / BLOCK_LEN <= DEGREE => {
+            xof8(cpu, cv, block, counter, block_len, flags, out)
+        }
+        _ => {
+            let cpu = detect16().expect("simd_lanes chose a kernel this CPU has");
+            xof16(cpu, cv, block, counter, block_len, flags, out)
+        }
     }
 }
 
 /// One kernel pass over the `out.len()` parents [`simd_lanes`] chose.
 #[cfg(target_arch = "x86_64")]
 fn simd_parents(cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: &mut [[u32; 8]]) {
-    use super::blake3_simd::{DEGREE, hash_parents8, hash_parents16, supported};
-    if out.len() > DEGREE || !supported() {
-        hash_parents16(cvs, key, flags, out);
-    } else {
-        hash_parents8(cvs, key, flags, out);
+    use super::blake3_simd::{DEGREE, detect, detect16, hash_parents8, hash_parents16};
+    match detect() {
+        Some(cpu) if out.len() <= DEGREE => hash_parents8(cpu, cvs, key, flags, out),
+        _ => {
+            let cpu = detect16().expect("simd_lanes chose a kernel this CPU has");
+            hash_parents16(cpu, cvs, key, flags, out)
+        }
     }
 }
 
@@ -395,9 +403,42 @@ fn simd_parents(cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: &mut [[u32; 8
     target_feature = "neon",
     target_endian = "little"
 ))]
-use super::blake3_neon::{
-    hash_chunks4 as simd_chunks, hash_parents4 as simd_parents, xof4 as simd_xof,
-};
+fn simd_chunks(input: &[u8], key: &[u32; 8], base: u64, flags: u32, out: &mut [[u32; 8]]) {
+    use super::blake3_neon::{detect, hash_chunks4};
+    let cpu = detect().expect("simd_lanes chose a kernel this CPU has");
+    hash_chunks4(cpu, input, key, base, flags, out)
+}
+
+#[cfg(all(
+    feature = "std",
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+fn simd_parents(cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: &mut [[u32; 8]]) {
+    use super::blake3_neon::{detect, hash_parents4};
+    let cpu = detect().expect("simd_lanes chose a kernel this CPU has");
+    hash_parents4(cpu, cvs, key, flags, out)
+}
+
+#[cfg(all(
+    feature = "std",
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+fn simd_xof(
+    cv: &[u32; 8],
+    block: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+    out: &mut [u8],
+) {
+    use super::blake3_neon::{detect, xof4};
+    let cpu = detect().expect("simd_lanes chose a kernel this CPU has");
+    xof4(cpu, cv, block, counter, block_len, flags, out)
+}
 
 // No kernels here: `simd_lanes` is always 0, so these are never reached.
 #[cfg(not(any(
@@ -1200,43 +1241,49 @@ mod tests {
     #[test]
     fn simd_kernels_match_scalar() {
         use super::super::blake3_simd::{
-            DEGREE, DEGREE16, hash_chunks8, hash_chunks8_no_vl, hash_chunks16, hash_parents8,
-            hash_parents8_no_vl, hash_parents16, supported, supported16,
+            DEGREE, DEGREE16, detect, detect16, hash_chunks8, hash_chunks8_no_vl, hash_chunks16,
+            hash_parents8, hash_parents8_no_vl, hash_parents16,
         };
+        use alloc::boxed::Box;
         std::eprintln!(
             "blake3: avx2={} avx512={}",
-            if supported() { "RUNNING" } else { "SKIPPED" },
-            if supported16() { "RUNNING" } else { "SKIPPED" },
+            if detect().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            },
+            if detect16().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            },
         );
-        type Chunks = fn(&[u8], &[u32; 8], u64, u32, &mut [[u32; 8]]);
-        type Parents = fn(&[[u32; 8]], &[u32; 8], u32, &mut [[u32; 8]]);
-        let kernels: [(bool, usize, Chunks, Parents, &str); 3] = [
-            (
-                supported(),
+        type Chunks = Box<dyn Fn(&[u8], &[u32; 8], u64, u32, &mut [[u32; 8]])>;
+        type Parents = Box<dyn Fn(&[[u32; 8]], &[u32; 8], u32, &mut [[u32; 8]])>;
+        let mut kernels: alloc::vec::Vec<(usize, Chunks, Parents, &str)> = alloc::vec::Vec::new();
+        if let Some(cpu) = detect() {
+            kernels.push((
                 DEGREE,
-                hash_chunks8_no_vl,
-                hash_parents8_no_vl,
+                Box::new(move |i, k, b, f, o| hash_chunks8_no_vl(cpu, i, k, b, f, o)),
+                Box::new(move |c, k, f, o| hash_parents8_no_vl(cpu, c, k, f, o)),
                 "avx2",
-            ),
-            (
-                supported(),
+            ));
+            kernels.push((
                 DEGREE,
-                hash_chunks8,
-                hash_parents8,
+                Box::new(move |i, k, b, f, o| hash_chunks8(cpu, i, k, b, f, o)),
+                Box::new(move |c, k, f, o| hash_parents8(cpu, c, k, f, o)),
                 "avx2 (vl if present)",
-            ),
-            (
-                supported16(),
+            ));
+        }
+        if let Some(cpu) = detect16() {
+            kernels.push((
                 DEGREE16,
-                hash_chunks16,
-                hash_parents16,
+                Box::new(move |i, k, b, f, o| hash_chunks16(cpu, i, k, b, f, o)),
+                Box::new(move |c, k, f, o| hash_parents16(cpu, c, k, f, o)),
                 "avx512",
-            ),
-        ];
-        for (ok, width, chunks, parents, name) in kernels {
-            if !ok {
-                continue;
-            }
+            ));
+        }
+        for (width, chunks, parents, name) in kernels {
             for lanes in 1..=width {
                 for c in kernel_cases(lanes) {
                     let mut got = alloc::vec![[0u32; 8]; lanes];
@@ -1299,18 +1346,31 @@ mod tests {
     #[test]
     fn simd_xof_kernels_match_scalar() {
         use super::super::blake3_simd::{
-            DEGREE, DEGREE16, supported, supported16, xof8, xof8_no_vl, xof16,
+            DEGREE, DEGREE16, detect, detect16, xof8, xof8_no_vl, xof16,
         };
-        type Xof = fn(&[u32; 8], &[u32; 16], u64, u32, u32, &mut [u8]);
-        let kernels: [(bool, usize, Xof, &str); 3] = [
-            (supported(), DEGREE, xof8_no_vl, "avx2"),
-            (supported(), DEGREE, xof8, "avx2 (vl if present)"),
-            (supported16(), DEGREE16, xof16, "avx512"),
-        ];
-        for (ok, width, xof, name) in kernels {
-            if !ok {
-                continue;
-            }
+        use alloc::boxed::Box;
+        type Xof = Box<dyn Fn(&[u32; 8], &[u32; 16], u64, u32, u32, &mut [u8])>;
+        let mut kernels: alloc::vec::Vec<(usize, Xof, &str)> = alloc::vec::Vec::new();
+        if let Some(cpu) = detect() {
+            kernels.push((
+                DEGREE,
+                Box::new(move |cv, b, c, l, f, o| xof8_no_vl(cpu, cv, b, c, l, f, o)),
+                "avx2",
+            ));
+            kernels.push((
+                DEGREE,
+                Box::new(move |cv, b, c, l, f, o| xof8(cpu, cv, b, c, l, f, o)),
+                "avx2 (vl if present)",
+            ));
+        }
+        if let Some(cpu) = detect16() {
+            kernels.push((
+                DEGREE16,
+                Box::new(move |cv, b, c, l, f, o| xof16(cpu, cv, b, c, l, f, o)),
+                "avx512",
+            ));
+        }
+        for (width, xof, name) in kernels {
             for n in 1..=width {
                 for counter in [0u64, 5, (1u64 << 32) - 3, u64::MAX - 2] {
                     let (o, want) = xof_case(n as u64 ^ counter, n, counter);
@@ -1340,15 +1400,16 @@ mod tests {
     ))]
     #[test]
     fn neon_xof_kernel_matches_scalar() {
-        use super::super::blake3_neon::{DEGREE, supported, xof4};
-        if !supported() {
+        use super::super::blake3_neon::{DEGREE, detect, xof4};
+        let Some(cpu) = detect() else {
             return;
-        }
+        };
         for n in 1..=DEGREE {
             for counter in [0u64, 5, (1u64 << 32) - 3, u64::MAX - 2] {
                 let (o, want) = xof_case(n as u64 ^ counter, n, counter);
                 let mut got = alloc::vec![0u8; n * BLOCK_LEN];
                 xof4(
+                    cpu,
                     &o.input_cv,
                     &o.block,
                     counter,
@@ -1397,24 +1458,28 @@ mod tests {
     ))]
     #[test]
     fn neon_kernels_match_scalar() {
-        use super::super::blake3_neon::{DEGREE, hash_chunks4, hash_parents4, supported};
+        use super::super::blake3_neon::{DEGREE, detect, hash_chunks4, hash_parents4};
         std::eprintln!(
             "blake3: neon={}",
-            if supported() { "RUNNING" } else { "SKIPPED" }
+            if detect().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            }
         );
-        if !supported() {
+        let Some(cpu) = detect() else {
             return;
-        }
+        };
         for lanes in 1..=DEGREE {
             for c in kernel_cases(lanes) {
                 let mut got = alloc::vec![[0u32; 8]; lanes];
-                hash_chunks4(&c.chunks, &c.key, c.base, c.flags, &mut got);
+                hash_chunks4(cpu, &c.chunks, &c.key, c.base, c.flags, &mut got);
                 assert_eq!(
                     got, c.chunk_cvs,
                     "neon chunks: {lanes} lanes, base {}, flags {}",
                     c.base, c.flags
                 );
-                hash_parents4(&c.parents_input, &c.key, c.flags, &mut got);
+                hash_parents4(cpu, &c.parents_input, &c.key, c.flags, &mut got);
                 assert_eq!(
                     got, c.parents,
                     "neon parents: {lanes} lanes, flags {}",
