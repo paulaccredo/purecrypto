@@ -8621,14 +8621,17 @@ fn spawn_udp_relay(target: u16, mut drop: impl FnMut(bool, &[u8]) -> bool + Send
     let port = front.local_addr().unwrap().port();
     let back = UdpSocket::bind("127.0.0.1:0").unwrap();
     back.connect(("127.0.0.1", target)).unwrap();
-    let poll = Some(std::time::Duration::from_millis(5));
-    front.set_read_timeout(poll).unwrap();
-    back.set_read_timeout(poll).unwrap();
+    // Not a read timeout: Windows can drop a datagram that arrives as one
+    // expires.
+    front.set_nonblocking(true).unwrap();
+    back.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
         let mut client = None;
         let mut buf = [0u8; 4096];
         loop {
+            let mut idle = true;
             if let Ok((n, from)) = front.recv_from(&mut buf) {
+                idle = false;
                 client = Some(from);
                 if !drop(true, &buf[..n]) {
                     let _ = back.send(&buf[..n]);
@@ -8636,9 +8639,14 @@ fn spawn_udp_relay(target: u16, mut drop: impl FnMut(bool, &[u8]) -> bool + Send
             }
             if let Ok(n) = back.recv(&mut buf)
                 && let Some(to) = client
-                && !drop(false, &buf[..n])
             {
-                let _ = front.send_to(&buf[..n], to);
+                idle = false;
+                if !drop(false, &buf[..n]) {
+                    let _ = front.send_to(&buf[..n], to);
+                }
+            }
+            if idle {
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
     });

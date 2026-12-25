@@ -293,8 +293,10 @@ impl ClientIo {
     fn pump(&mut self, qc: &mut QuicConnection) -> Result<(), String> {
         self.drain_outbound(qc)?;
         let wait = quic_wait(qc, self.epoch);
-        self.sock.set_read_timeout(Some(wait)).ok();
-        match crate::ecn_socket::recv_ecn(&self.sock, &mut self.buf) {
+        let got = crate::ecn_socket::recv_within(&self.sock, wait, || {
+            crate::ecn_socket::recv_ecn(&self.sock, &mut self.buf)
+        });
+        match got {
             Ok((n, _from, ecn)) if n > 0 => {
                 qc.set_now_secs(unix_now_secs());
                 // The socket is connected, so the datagram came from the
@@ -1247,8 +1249,10 @@ fn run_quic_server_loop(server: &mut QuicServer, sock: &UdpSocket, opts: &Server
             .next_timeout()
             .unwrap_or(Duration::from_millis(100))
             .clamp(Duration::from_millis(1), Duration::from_millis(100));
-        sock.set_read_timeout(Some(wait)).ok();
-        match crate::ecn_socket::recv_ecn(sock, &mut net_buf) {
+        let got = crate::ecn_socket::recv_within(sock, wait, || {
+            crate::ecn_socket::recv_ecn(sock, &mut net_buf)
+        });
+        match got {
             Ok((n, from, ecn)) if n > 0 => {
                 let vn_before = server.version_negotiations_sent();
                 let _ = server.recv(from, ecn, &net_buf[..n]);

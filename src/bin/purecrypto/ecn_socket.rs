@@ -314,3 +314,37 @@ mod tests {
         assert_eq!(&buf[..n], b"fits");
     }
 }
+
+/// Runs `recv` on `sock`, waiting up to `wait` for a datagram.
+///
+/// Windows can drop a datagram that arrives as a socket read timeout
+/// expires, so there the socket is polled without blocking.
+pub(crate) fn recv_within<T>(
+    sock: &std::net::UdpSocket,
+    wait: std::time::Duration,
+    mut recv: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    #[cfg(windows)]
+    {
+        let end = std::time::Instant::now() + wait;
+        sock.set_nonblocking(true)?;
+        let got = loop {
+            match recv() {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < end =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                got => break got,
+            }
+        };
+        sock.set_nonblocking(false)?;
+        got
+    }
+    #[cfg(not(windows))]
+    {
+        sock.set_read_timeout(Some(wait))?;
+        recv()
+    }
+}

@@ -271,11 +271,12 @@ pub(crate) fn step(
         Some(t) => t.saturating_sub(clock.now()).min(POLL),
         None => POLL,
     };
-    // A zero timeout means "block forever" to the socket API.
-    let _ = link
-        .socket
-        .set_read_timeout(Some(wait.max(Duration::from_millis(1))));
-    let seen = match link.recv(buf) {
+    // A zero timeout is an error to `set_read_timeout`.
+    let got =
+        crate::ecn_socket::recv_within(&link.socket, wait.max(Duration::from_millis(1)), || {
+            link.recv(buf)
+        });
+    let seen = match got {
         // A ClientHello from another address while this connection is
         // live, in handshake or not: discarded, never fed and never a
         // handoff (see `Link` — it is unauthenticated, and acting on it
