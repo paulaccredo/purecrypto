@@ -124,7 +124,8 @@ cc app.c -I include target/release/libpurecrypto.a -lpthread -ldl -lm -o app
   opt-in features (`std` is the default and implies `alloc`). Most
   primitives, and the fixed-curve half of `ec`, need no allocator at all.
   The x86_64 hardware backends (SHA-NI, AES-NI, PCLMULQDQ, AVX2/AVX-512)
-  are detected with `CPUID` and work without `std`. A `no_std` aarch64
+  are detected with `CPUID` and work without `std`. 32-bit x86 has the
+  AES-NI, PCLMULQDQ and SHA-NI backends. A `no_std` aarch64
   build cannot ask the OS, so it uses the SHA-1/SHA-2 instructions when
   the target enables them at compile time (`-C target-feature=+sha2,+sha3`);
   its other crypto-extension kernels still need `std`.

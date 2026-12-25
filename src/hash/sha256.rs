@@ -290,6 +290,7 @@ const fn rotr(x: u32, n: u32) -> u32 {
 #[inline]
 #[cfg_attr(
     any(
+        target_arch = "x86",
         target_arch = "x86_64",
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ),
@@ -297,6 +298,7 @@ const fn rotr(x: u32, n: u32) -> u32 {
 )]
 pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
     #[cfg(any(
+        target_arch = "x86",
         target_arch = "x86_64",
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ))]
@@ -317,6 +319,7 @@ pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
 #[inline]
 #[cfg_attr(
     any(
+        target_arch = "x86",
         target_arch = "x86_64",
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ),
@@ -325,6 +328,7 @@ pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
 fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
     debug_assert!(data.len().is_multiple_of(64));
     #[cfg(any(
+        target_arch = "x86",
         target_arch = "x86_64",
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ))]
@@ -553,7 +557,10 @@ mod tests {
     /// The SHA-NI compression must produce identical state to the software
     /// path for every block, across all initial-state / message combinations
     /// exercised here. Runs only where the extension exists.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        feature = "std",
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     #[allow(unsafe_code)] // calls the `unsafe` hardware backend directly
     fn sha256_hardware_matches_software() {

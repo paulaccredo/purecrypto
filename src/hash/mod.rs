@@ -144,6 +144,7 @@ pub(crate) mod sha512_mb;
 // `std`); aarch64 with `std` (OS detection) or with the `sha2` target feature
 // enabled at compile time (see `crate::cpu`).
 #[cfg(any(
+    target_arch = "x86",
     target_arch = "x86_64",
     all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
 ))]

@@ -16,7 +16,7 @@
 #![allow(unused_unsafe)]
 
 /// Whether a hardware SHA-256 backend is available.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(super) fn sha256_supported() -> bool {
     !crate::ct::force_portable() && crate::cpu::sha_ni()
 }
@@ -51,7 +51,7 @@ pub(super) unsafe fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
         return;
     }
     // SAFETY: only called after `sha256_supported()` confirmed the features.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
         x86::compress256_blocks(h, data)
     }
@@ -90,7 +90,7 @@ pub(super) unsafe fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
 /// aarch64 `sha2` feature covers FEAT_SHA1 as well as FEAT_SHA256 — so this is
 /// the same predicate as [`sha256_supported`], spelled out separately because the
 /// SHA-1 dispatch is a different call site.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(super) fn sha1_supported() -> bool {
     !crate::ct::force_portable() && crate::cpu::sha_ni()
 }
@@ -124,7 +124,7 @@ pub(super) unsafe fn compress_sha1_blocks(h: &mut [u32; 5], data: &[u8]) {
         return;
     }
     // SAFETY: only called after `sha1_supported()` confirmed the features.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
         x86::compress_sha1_blocks(h, data)
     }
@@ -134,9 +134,12 @@ pub(super) unsafe fn compress_sha1_blocks(h: &mut [u32; 5], data: &[u8]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86 {
     use crate::hash::sha256::K256;
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::*;
 
     /// SHA-NI multi-block compression. The state is loaded into the ABEF / CDGH
