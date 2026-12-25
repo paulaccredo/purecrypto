@@ -155,17 +155,24 @@ mod hw {
     #![allow(unsafe_code)]
     use super::{Fe, MAX_LIMBS};
     use crate::cipher::clmul;
+    use crate::cpu::Ghash;
 
     #[inline]
-    pub(super) fn supported() -> bool {
-        clmul::supported()
+    pub(super) fn detect() -> Option<Ghash> {
+        clmul::detect()
     }
 
     /// XORs the unreduced product of the low `l` limbs of `a` and `b` into
-    /// `c`. The caller has checked [`supported`].
+    /// `c`.
+    #[inline]
+    pub(super) fn mul_into(_cpu: Ghash, l: usize, a: &Fe, b: &Fe, c: &mut [u64; 2 * MAX_LIMBS]) {
+        // SAFETY: the token proves the features.
+        unsafe { mul_into_clmul(l, a, b, c) }
+    }
+
     #[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes,neon"))]
     #[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq,sse2"))]
-    pub(super) unsafe fn mul_into(l: usize, a: &Fe, b: &Fe, c: &mut [u64; 2 * MAX_LIMBS]) {
+    unsafe fn mul_into_clmul(l: usize, a: &Fe, b: &Fe, c: &mut [u64; 2 * MAX_LIMBS]) {
         for i in 0..l {
             for j in 0..l {
                 // SAFETY: the caller established the target feature.
@@ -286,13 +293,8 @@ impl Field {
             feature = "std",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if hw::supported() {
-            // SAFETY: `hw::supported` detected the carry-less multiply
-            // instructions on this CPU.
-            #[allow(unsafe_code)]
-            unsafe {
-                hw::mul_into(self.limbs, a, b, &mut c)
-            };
+        if let Some(cpu) = hw::detect() {
+            hw::mul_into(cpu, self.limbs, a, b, &mut c);
             return self.reduce(&mut c);
         }
         self.mul_soft_into(a, b, &mut c);

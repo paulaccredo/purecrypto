@@ -17,24 +17,62 @@
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
 
-#[cfg(target_arch = "aarch64")]
-pub(super) use arm::{ctr_ghash_fused, gf_mul, ghash_blocks, polyval_blocks};
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(super) use x86::{gf_mul, polyval_blocks};
+use crate::cpu::Ghash;
 
-/// Whether a hardware GHASH backend is available on this CPU.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) fn supported() -> bool {
-    !crate::ct::force_portable()
-        && crate::cpu::pclmulqdq()
-        && crate::cpu::sse2()
-        && crate::cpu::ssse3()
+/// The hardware carry-less multiply backend, if the CPU has one.
+pub(crate) fn detect() -> Option<Ghash> {
+    Ghash::detect().filter(|_| !crate::ct::force_portable())
 }
 
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn supported() -> bool {
-    // FEAT_PMULL (the 64→128 polynomial multiply) is reported under "aes".
-    !crate::ct::force_portable() && crate::cpu::aes() && crate::cpu::neon()
+/// Safe entry points. A [`Ghash`] token proves the CPU features of the kernels.
+#[allow(unsafe_code)]
+impl Ghash {
+    #[inline]
+    pub(super) fn gf_mul(self, x: u128, y: u128) -> u128 {
+        #[cfg(target_arch = "aarch64")]
+        use arm::gf_mul;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        use x86::gf_mul;
+        // SAFETY: `self` proves the features.
+        unsafe { gf_mul(x, y) }
+    }
+
+    #[inline]
+    pub(super) fn polyval_blocks(self, x: u128, hpow: &[u128; 8], blocks: &[u8]) -> u128 {
+        #[cfg(target_arch = "aarch64")]
+        use arm::polyval_blocks;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        use x86::polyval_blocks;
+        // SAFETY: `self` proves the features.
+        unsafe { polyval_blocks(x, hpow, blocks) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub(super) fn ghash_blocks(self, x: u128, hpow: &[u128; 8], blocks: &[u8]) -> u128 {
+        // SAFETY: `self` proves the features.
+        unsafe { arm::ghash_blocks(x, hpow, blocks) }
+    }
+
+    /// The fused AES-CTR and GHASH loop. It asserts the buffer length and the
+    /// schedule length itself.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ctr_ghash_fused(
+        self,
+        _aes: crate::cpu::Aes,
+        round_keys: &[u8],
+        nr: usize,
+        ctr: u128,
+        hpow: &[u128; 8],
+        acc: u128,
+        buf: &mut [u8],
+        encrypt: bool,
+    ) -> u128 {
+        // SAFETY: the two tokens prove the features.
+        unsafe { arm::ctr_ghash_fused(round_keys, nr, ctr, hpow, acc, buf, encrypt) }
+    }
 }
 
 /// Raw 64×64 → 128 carry-less product `a · b` over GF(2)[X] (no
@@ -156,7 +194,7 @@ mod x86 {
 
     /// GCM-convention GF(2¹²⁸) product matching `super::super::gcm::gf_mul`.
     #[target_feature(enable = "pclmulqdq,sse2,ssse3")]
-    pub(in super::super) unsafe fn gf_mul(x: u128, y: u128) -> u128 {
+    pub(super) unsafe fn gf_mul(x: u128, y: u128) -> u128 {
         unsafe {
             let a = bswap(_mm_loadu_si128(x.to_be_bytes().as_ptr() as *const __m128i));
             let b = bswap(_mm_loadu_si128(y.to_be_bytes().as_ptr() as *const __m128i));
@@ -225,11 +263,7 @@ mod x86 {
     /// into a scratch window first. The accumulator is read and returned in
     /// the GCM `u128` form (`to_le_bytes` of it is the POLYVAL output block).
     #[target_feature(enable = "pclmulqdq,sse2,ssse3")]
-    pub(in super::super) unsafe fn polyval_blocks(
-        x: u128,
-        hpow: &[u128; 8],
-        blocks: &[u8],
-    ) -> u128 {
+    pub(super) unsafe fn polyval_blocks(x: u128, hpow: &[u128; 8], blocks: &[u8]) -> u128 {
         unsafe { hash_blocks::<false>(x, hpow, blocks) }
     }
 
@@ -392,7 +426,7 @@ mod arm {
     /// `vld1q_u8(x.to_le_bytes())` yields the byte-swapped representation
     /// directly (the x86 path achieves the same with an explicit `bswap`).
     #[target_feature(enable = "aes,neon")]
-    pub(in super::super) unsafe fn gf_mul(x: u128, y: u128) -> u128 {
+    pub(super) unsafe fn gf_mul(x: u128, y: u128) -> u128 {
         unsafe {
             let a = vld1q_u8(x.to_le_bytes().as_ptr());
             let b = vld1q_u8(y.to_le_bytes().as_ptr());
@@ -457,7 +491,7 @@ mod arm {
     /// `< 4`-block tail folds serially. Returns the same value as repeated
     /// `gf_mul(x ⊕ bᵢ, h)`.
     #[target_feature(enable = "aes,neon")]
-    pub(in super::super) unsafe fn ghash_blocks(x: u128, hpow: &[u128; 8], blocks: &[u8]) -> u128 {
+    pub(super) unsafe fn ghash_blocks(x: u128, hpow: &[u128; 8], blocks: &[u8]) -> u128 {
         unsafe { hash_blocks::<true>(x, hpow, blocks) }
     }
 
@@ -468,11 +502,7 @@ mod arm {
     /// the same `u128` form as `ghash_blocks` (`to_le_bytes` of it is the
     /// POLYVAL output block).
     #[target_feature(enable = "aes,neon")]
-    pub(in super::super) unsafe fn polyval_blocks(
-        x: u128,
-        hpow: &[u128; 8],
-        blocks: &[u8],
-    ) -> u128 {
+    pub(super) unsafe fn polyval_blocks(x: u128, hpow: &[u128; 8], blocks: &[u8]) -> u128 {
         unsafe { hash_blocks::<false>(x, hpow, blocks) }
     }
 
@@ -560,7 +590,7 @@ mod arm {
     /// Constant-time: AESE/AESMC and PMULL are data-independent, and the only
     /// branches depend on the public buffer length and direction flag.
     #[target_feature(enable = "aes,neon")]
-    pub(in super::super) unsafe fn ctr_ghash_fused(
+    pub(super) unsafe fn ctr_ghash_fused(
         round_keys: &[u8],
         nr: usize,
         ctr: u128,
@@ -701,17 +731,17 @@ mod tests {
     /// extensions exist (the kernel is `#[target_feature]`-gated).
     #[test]
     fn ctr_ghash_fused_rejects_ragged_buffer() {
-        if !super::supported() {
+        let (Some(cpu), Some(aes)) = (super::detect(), crate::cpu::Aes::detect()) else {
             std::eprintln!("ctr_ghash_fused: SKIPPED precondition test (no carryless multiply)");
             return;
-        }
+        };
         // A zero AES-128 schedule: never read, the length check fires first.
         let rk = [0u8; 176];
         let hpow = [0u128; 8];
         for len in [16usize, 64, 127, 129, 256 + 16] {
             let mut buf = std::vec![0u8; len];
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                super::ctr_ghash_fused(&rk, 10, 0, &hpow, 0, &mut buf, true)
+                cpu.ctr_ghash_fused(aes, &rk, 10, 0, &hpow, 0, &mut buf, true)
             }));
             let msg = match r {
                 Ok(_) => panic!("ctr_ghash_fused accepted a {len}-byte buffer"),

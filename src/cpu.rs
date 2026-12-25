@@ -336,6 +336,18 @@ token! {
     Aes = aes
 }
 
+token! {
+    /// Carry-less multiply for GHASH: `pclmulqdq,sse2,ssse3`.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Ghash = pclmulqdq, sse2, ssse3
+}
+
+token! {
+    /// FEAT_PMULL (reported under FEAT_AES) and NEON.
+    #[cfg(target_arch = "aarch64")]
+    Ghash = aes, neon
+}
+
 /// aarch64 feature probe: the OS's answer with `std`, the compile-time target
 /// features without it (see the module docs).
 #[cfg(all(target_arch = "aarch64", feature = "std"))]

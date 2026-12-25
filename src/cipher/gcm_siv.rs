@@ -89,11 +89,10 @@ struct Polyval {
         target_arch = "x86_64",
         all(feature = "std", target_arch = "aarch64")
     ))]
-    hpow: Option<[u128; 8]>,
+    hpow: Option<(crate::cpu::Ghash, [u128; 8])>,
 }
 
 impl Polyval {
-    #[allow(unsafe_code)]
     fn new(h: &[u8; 16]) -> Self {
         let h = u128::from_le_bytes(*h);
         Polyval {
@@ -104,35 +103,30 @@ impl Polyval {
                 target_arch = "x86_64",
                 all(feature = "std", target_arch = "aarch64")
             ))]
-            hpow: super::clmul::supported().then(|| {
+            hpow: super::clmul::detect().map(|cpu| {
                 let hx = mulx_ghash(h);
                 let mut hp = [hx; 8];
                 for i in 1..8 {
-                    // SAFETY: `supported()` confirmed the carryless-multiply
-                    // features `gf_mul` requires.
-                    hp[i] = unsafe { super::clmul::gf_mul(hp[i - 1], hx) };
+                    hp[i] = cpu.gf_mul(hp[i - 1], hx);
                 }
-                hp
+                (cpu, hp)
             }),
         }
     }
 
     /// Absorbs whole `blocks` through the hardware GHASH when it is available
     /// and returns what is left for the software path (all or nothing).
-    #[allow(unsafe_code)]
     fn update_blocks_hw<'a>(&mut self, blocks: &'a [u8]) -> &'a [u8] {
         #[cfg(any(
             target_arch = "x86",
             target_arch = "x86_64",
             all(feature = "std", target_arch = "aarch64")
         ))]
-        if let Some(hpow) = &self.hpow {
+        if let Some((cpu, hpow)) = &self.hpow {
             // The aggregated GHASH kernel in its POLYVAL form: little-endian
             // blocks already are the kernel's reflected representation, so
             // they are consumed in place (no byte-reversed scratch window).
-            // SAFETY: `hpow` is only set when `clmul::supported()` confirmed
-            // the features `polyval_blocks` requires.
-            self.acc = unsafe { super::clmul::polyval_blocks(self.acc, hpow, blocks) };
+            self.acc = cpu.polyval_blocks(self.acc, hpow, blocks);
             return &[];
         }
         blocks
@@ -155,7 +149,6 @@ impl Polyval {
     }
 
     /// Absorbs one 16-byte block: `acc = (acc ⊕ block) · H`.
-    #[allow(unsafe_code)]
     fn update_block(&mut self, block: &[u8; 16]) {
         self.acc ^= u128::from_le_bytes(*block);
         #[cfg(any(
@@ -163,9 +156,8 @@ impl Polyval {
             target_arch = "x86_64",
             all(feature = "std", target_arch = "aarch64")
         ))]
-        if let Some(hpow) = &self.hpow {
-            // SAFETY: as in `update_padded`.
-            self.acc = unsafe { super::clmul::gf_mul(self.acc, hpow[0]) };
+        if let Some((cpu, hpow)) = &self.hpow {
+            self.acc = cpu.gf_mul(self.acc, hpow[0]);
             return;
         }
         self.acc = polyval_mul(self.acc, self.h);
@@ -188,7 +180,7 @@ impl Drop for Polyval {
             target_arch = "x86_64",
             all(feature = "std", target_arch = "aarch64")
         ))]
-        if let Some(hp) = &mut self.hpow {
+        if let Some((_, hp)) = &mut self.hpow {
             hp.zeroize();
         }
     }

@@ -63,42 +63,20 @@ fn fused_schedule_ok(rk: &[u8], nr: usize) -> bool {
     matches!(nr, 10 | 12 | 14) && rk.len() >= 16 * (nr + 1)
 }
 
-/// Whether this CPU implements the AES instruction-set extension the fused
-/// kernel executes (AES-NI on x86_64, FEAT_AES on aarch64). Re-checked here
-/// rather than trusting `hw_aes_schedule`'s word for it.
-#[cfg(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    all(feature = "std", target_arch = "aarch64")
-))]
-#[inline]
-fn hw_aes_available() -> bool {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        crate::cpu::aes()
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::cpu::aes()
-    }
-}
-
 /// AES-GCM context, parameterized over the underlying block cipher.
 #[derive(Clone)]
 pub struct Gcm<C: BlockCipher> {
     cipher: C,
     /// Hash subkey `H = E_K(0¹²⁸)`.
     h: u128,
-    /// Whether to use the hardware (PCLMULQDQ / PMULL) GHASH multiply. Probed
-    /// once at construction; the software `gf_mul` is the fallback. Only
-    /// present on the targets that have a hardware GHASH backend (x86_64 and
-    /// aarch64, with `std` for the runtime feature probe).
+    /// The hardware GHASH multiply (PCLMULQDQ / PMULL), probed once at
+    /// construction; the software `gf_mul` is the fallback.
     #[cfg(any(
         target_arch = "x86",
         target_arch = "x86_64",
         all(feature = "std", target_arch = "aarch64")
     ))]
-    ghash_hw: bool,
+    ghash: Option<crate::cpu::Ghash>,
     /// Precomputed hash-subkey powers for the aggregated (multi-block,
     /// single-reduction) hardware GHASH, computed once here so neither the
     /// bulk hash nor the fused CTR+GHASH loop rederives them per message. On
@@ -111,7 +89,7 @@ pub struct Gcm<C: BlockCipher> {
     ))]
     hpow: HTable,
     /// The x86_64 kernel tier probed at construction (`Some` exactly when
-    /// `ghash_hw` is set): the proof the wide kernels may run.
+    /// `ghash` is): the proof the wide kernels may run.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     tier: Option<super::aes::wide_x86::Tier>,
 }
@@ -130,28 +108,26 @@ impl<C: BlockCipher> Gcm<C> {
         cipher.encrypt_block(&mut h);
         let h = u128::from_be_bytes(h);
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let (ghash_hw, hpow, tier) = {
+        let (ghash, hpow, tier) = {
             let tier = super::aes::wide_x86::tier();
             let hp = match tier {
                 // SAFETY: every tier includes PCLMULQDQ, SSE2 and SSSE3.
                 Some(_) => unsafe { super::aes::wide_x86::ghash_table(h) },
                 None => [0u128; super::aes::wide_x86::HTAB_LEN],
             };
-            (tier.is_some(), hp, tier)
+            (tier.and_then(|_| crate::cpu::Ghash::detect()), hp, tier)
         };
         #[cfg(all(feature = "std", target_arch = "aarch64"))]
-        let (ghash_hw, hpow) = {
-            let hw = super::clmul::supported();
+        let (ghash, hpow) = {
+            let ghash = super::clmul::detect();
             let mut hp = [0u128; 8];
-            if hw {
+            if let Some(cpu) = ghash {
                 hp[0] = h;
                 for i in 1..8 {
-                    // SAFETY: `supported()` confirmed the carryless-multiply
-                    // features `gf_mul` requires.
-                    hp[i] = unsafe { super::clmul::gf_mul(hp[i - 1], h) };
+                    hp[i] = cpu.gf_mul(hp[i - 1], h);
                 }
             }
-            (hw, hp)
+            (ghash, hp)
         };
         Gcm {
             cipher,
@@ -161,7 +137,7 @@ impl<C: BlockCipher> Gcm<C> {
                 target_arch = "x86_64",
                 all(feature = "std", target_arch = "aarch64")
             ))]
-            ghash_hw,
+            ghash,
             #[cfg(any(
                 target_arch = "x86",
                 target_arch = "x86_64",
@@ -174,13 +150,12 @@ impl<C: BlockCipher> Gcm<C> {
     }
 
     /// Aggregated hardware GHASH of the whole blocks `blocks` into `x`. Only
-    /// called with `ghash_hw` set.
+    /// called with `ghash` set.
     #[cfg(any(
         target_arch = "x86",
         target_arch = "x86_64",
         all(feature = "std", target_arch = "aarch64")
     ))]
-    #[allow(unsafe_code)]
     #[inline]
     fn ghash_bulk(&self, x: u128, blocks: &[u8]) -> u128 {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -194,26 +169,26 @@ impl<C: BlockCipher> Gcm<C> {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            // SAFETY: `ghash_hw` is only set when `clmul::supported()`
-            // confirmed the carryless-multiply features `ghash_blocks` requires.
-            unsafe { super::clmul::ghash_blocks(x, &self.hpow, blocks) }
+            match self.ghash {
+                Some(cpu) => cpu.ghash_blocks(x, &self.hpow, blocks),
+                None => blocks
+                    .chunks_exact(16)
+                    .fold(x, |x, b| self.mul_h(x ^ load_block(b))),
+            }
         }
     }
 
     /// GF(2¹²⁸) multiply by the hash subkey, dispatched to the hardware GHASH
     /// when available. Both paths are constant-time and return identical values.
     #[inline]
-    #[allow(unsafe_code)]
     fn mul_h(&self, x: u128) -> u128 {
         #[cfg(any(
             target_arch = "x86",
             target_arch = "x86_64",
             all(feature = "std", target_arch = "aarch64")
         ))]
-        if self.ghash_hw {
-            // SAFETY: `ghash_hw` is only set when `clmul::supported()` confirmed
-            // the PCLMULQDQ/SSSE3 features this function requires.
-            return unsafe { super::clmul::gf_mul(x, self.h) };
+        if let Some(cpu) = self.ghash {
+            return cpu.gf_mul(x, self.h);
         }
         gf_mul(x, self.h)
     }
@@ -238,7 +213,6 @@ impl<C: BlockCipher> Gcm<C> {
     }
 
     /// GHASH over associated data `aad` and ciphertext `ct`.
-    #[allow(unsafe_code)]
     fn ghash(&self, aad: &[u8], ct: &[u8]) -> u128 {
         let mut x = 0u128;
         for chunk in aad.chunks(16) {
@@ -253,7 +227,7 @@ impl<C: BlockCipher> Gcm<C> {
             target_arch = "x86_64",
             all(feature = "std", target_arch = "aarch64")
         ))]
-        let tail = if self.ghash_hw {
+        let tail = if self.ghash.is_some() {
             let full = ct.len() & !15;
             x = self.ghash_bulk(x, &ct[..full]);
             &ct[full..]
@@ -282,14 +256,13 @@ impl<C: BlockCipher> Gcm<C> {
     /// partial `data` terminates the block stream — GHASH is only associative
     /// across whole 16-byte blocks — so callers that keep feeding must pass
     /// whole blocks until the last call.
-    #[allow(unsafe_code)]
     pub(super) fn ghash_fold(&self, mut x: u128, data: &[u8]) -> u128 {
         #[cfg(any(
             target_arch = "x86",
             target_arch = "x86_64",
             all(feature = "std", target_arch = "aarch64")
         ))]
-        let tail = if self.ghash_hw {
+        let tail = if self.ghash.is_some() {
             let full = data.len() & !15;
             x = self.ghash_bulk(x, &data[..full]);
             &data[full..]
@@ -346,13 +319,12 @@ impl<C: BlockCipher> Gcm<C> {
 
     /// Folds `data` (any length; the final partial block is zero-padded) into
     /// the GHASH accumulator `x` via the aggregated hardware path. Only called
-    /// from the fused path, i.e. with `ghash_hw` set.
+    /// from the fused path, i.e. with `ghash` set.
     #[cfg(any(
         target_arch = "x86",
         target_arch = "x86_64",
         all(feature = "std", target_arch = "aarch64")
     ))]
-    #[allow(unsafe_code)]
     fn ghash_partial(&self, mut x: u128, data: &[u8]) -> u128 {
         let full = data.len() & !15;
         if full > 0 {
@@ -381,7 +353,6 @@ impl<C: BlockCipher> Gcm<C> {
         target_arch = "x86_64",
         all(feature = "std", target_arch = "aarch64")
     ))]
-    #[allow(unsafe_code)]
     fn crypt_fused(
         &self,
         j0: u128,
@@ -389,9 +360,9 @@ impl<C: BlockCipher> Gcm<C> {
         buffer: &mut [u8],
         encrypt: bool,
     ) -> Option<[u8; 16]> {
-        if !self.ghash_hw {
-            return None;
-        }
+        // Only the aarch64 kernel takes the token. The x86 one takes the tier.
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+        let ghash = self.ghash?;
         let (rk, nr) = self.cipher.hw_aes_schedule()?;
         // `hw_aes_schedule` is an overridable trait method, so its answer is
         // untrusted: a third-party `BlockCipher` could hand back a short
@@ -399,9 +370,11 @@ impl<C: BlockCipher> Gcm<C> {
         // without it. The kernel below reads `16 * (nr + 1)` bytes through a
         // raw pointer and executes AES instructions, so validate all of it
         // and fall back to the generic two-pass path on any mismatch.
-        if !fused_schedule_ok(rk, nr) || !hw_aes_available() {
+        if !fused_schedule_ok(rk, nr) {
             return None;
         }
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+        let aes = crate::cpu::Aes::detect()?;
         // The wide kernels' tier also covers AES-NI (and VAES for the wider
         // ones), checked against the CPU at construction.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -435,22 +408,18 @@ impl<C: BlockCipher> Gcm<C> {
         let fused = total_len & !127;
         #[cfg(target_arch = "aarch64")]
         if fused > 0 {
-            // SAFETY: `ghash_hw` confirmed the carryless multiplier
-            // (PCLMULQDQ/SSSE3 or PMULL/NEON) and the runtime check above
-            // confirmed the AES extension — the features the kernel requires;
             // `fused_schedule_ok` checked `nr ∈ {10, 12, 14}` and
             // `rk.len() >= 16 * (nr + 1)`.
-            x = unsafe {
-                super::clmul::ctr_ghash_fused(
-                    rk,
-                    nr,
-                    ctr0,
-                    &self.hpow,
-                    x,
-                    &mut buffer[..fused],
-                    encrypt,
-                )
-            };
+            x = ghash.ctr_ghash_fused(
+                aes,
+                rk,
+                nr,
+                ctr0,
+                &self.hpow,
+                x,
+                &mut buffer[..fused],
+                encrypt,
+            );
         }
 
         // Tail (aarch64: < 8 blocks; x86_64: the final partial block, if
@@ -759,12 +728,11 @@ mod tests {
         any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
-    #[allow(unsafe_code)]
     fn ghash_hardware_matches_software() {
-        if !crate::cipher::clmul::supported() {
+        let Some(cpu) = crate::cipher::clmul::detect() else {
             std::eprintln!("ghash: SKIPPED hardware/software differential (no carryless multiply)");
             return;
-        }
+        };
         let mut s = 0x1234_5678_9abc_def0u64;
         let mut next = || {
             s ^= s << 13;
@@ -776,14 +744,14 @@ mod tests {
         let edges: [u128; 4] = [0, 1, u128::MAX, 1u128 << 127];
         for &x in &edges {
             for &y in &edges {
-                let hw = unsafe { crate::cipher::clmul::gf_mul(x, y) };
+                let hw = cpu.gf_mul(x, y);
                 assert_eq!(hw, gf_mul(x, y), "edge x={x:032x} y={y:032x}");
             }
         }
         for _ in 0..20_000 {
             let x = ((next() as u128) << 64) | next() as u128;
             let y = ((next() as u128) << 64) | next() as u128;
-            let hw = unsafe { crate::cipher::clmul::gf_mul(x, y) };
+            let hw = cpu.gf_mul(x, y);
             assert_eq!(hw, gf_mul(x, y), "rand x={x:032x} y={y:032x}");
         }
     }
@@ -825,7 +793,7 @@ mod tests {
     #[test]
     fn aggregated_ghash_matches_serial_reference() {
         use std::vec::Vec;
-        if !crate::cipher::clmul::supported() {
+        if crate::cipher::clmul::detect().is_none() {
             std::eprintln!("ghash: SKIPPED aggregated/serial differential (no carryless multiply)");
             return;
         }
