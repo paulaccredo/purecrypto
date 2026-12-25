@@ -804,21 +804,21 @@ enum Backend {
     Portable,
     /// 256-bit lanes: one BLAKE2b row (16 words) in four `ymm`.
     #[cfg(target_arch = "x86_64")]
-    Avx2,
+    Avx2(crate::cpu::Avx2),
     /// 512-bit lanes, with `vprorq` rotations.
     #[cfg(target_arch = "x86_64")]
-    Avx512,
+    Avx512(crate::cpu::Avx512Bw),
 }
 
 impl Backend {
     fn detect() -> Self {
         #[cfg(target_arch = "x86_64")]
         if !crate::ct::force_portable() {
-            if simd::avx512_supported() {
-                return Backend::Avx512;
+            if let Some(cpu) = crate::cpu::Avx512Bw::detect() {
+                return Backend::Avx512(cpu);
             }
-            if simd::avx2_supported() {
-                return Backend::Avx2;
+            if let Some(cpu) = crate::cpu::Avx2::detect() {
+                return Backend::Avx2(cpu);
             }
         }
         Backend::Portable
@@ -848,12 +848,12 @@ impl Backend {
                 compress_portable(s, refb, next, xor_into)
             }
             #[cfg(target_arch = "x86_64")]
-            Backend::Avx2 => {
-                simd::compress_avx2(&mut s.state, &mut s.xy, refb, next, xor_into, hint)
+            Backend::Avx2(cpu) => {
+                simd::compress_avx2(cpu, &mut s.state, &mut s.xy, refb, next, xor_into, hint)
             }
             #[cfg(target_arch = "x86_64")]
-            Backend::Avx512 => {
-                simd::compress_avx512(&mut s.state, &mut s.xy, refb, next, xor_into, hint)
+            Backend::Avx512(cpu) => {
+                simd::compress_avx512(cpu, &mut s.state, &mut s.xy, refb, next, xor_into, hint)
             }
         }
     }
@@ -1094,14 +1094,6 @@ mod simd {
     use super::BLOCK;
     use core::arch::x86_64::*;
 
-    pub(super) fn avx2_supported() -> bool {
-        crate::cpu::avx2()
-    }
-
-    pub(super) fn avx512_supported() -> bool {
-        crate::cpu::avx512bw()
-    }
-
     /// Expands `$body` once per listed index, with `$k` bound to that
     /// literal: a guaranteed full unroll, so every vector index is a constant
     /// and the whole block stays in registers.
@@ -1204,6 +1196,7 @@ mod simd {
 
     /// Safe entry: [`super::Backend::compress`] for AVX2.
     pub(super) fn compress_avx2<F: FnOnce(u64) -> *const u8>(
+        _cpu: crate::cpu::Avx2,
         state: &mut [u64; 128],
         xy: &mut [u64; 128],
         refb: &[u8; BLOCK],
@@ -1211,8 +1204,7 @@ mod simd {
         xor_into: bool,
         hint: F,
     ) {
-        assert!(avx2_supported());
-        // SAFETY: AVX2 was just confirmed; all pointers come from references
+        // SAFETY: `_cpu` proves AVX2; all pointers come from references
         // to 1024-byte buffers, and `state`/`xy` are 64-byte aligned
         // (`GScratch` is `align(64)` with `state` at offset 0, `xy` at 1024).
         unsafe { compress_avx2_impl(state, xy, refb, next, xor_into, hint) }
@@ -1350,6 +1342,7 @@ mod simd {
 
     /// Safe entry: [`super::Backend::compress`] for AVX-512 (F + BW).
     pub(super) fn compress_avx512<F: FnOnce(u64) -> *const u8>(
+        _cpu: crate::cpu::Avx512Bw,
         state: &mut [u64; 128],
         xy: &mut [u64; 128],
         refb: &[u8; BLOCK],
@@ -1357,8 +1350,7 @@ mod simd {
         xor_into: bool,
         hint: F,
     ) {
-        assert!(avx512_supported());
-        // SAFETY: AVX-512F/BW were just confirmed; pointers and alignment as
+        // SAFETY: `_cpu` proves AVX-512F/BW; pointers and alignment as
         // in `compress_avx2`.
         unsafe { compress_avx512_impl(state, xy, refb, next, xor_into, hint) }
     }
@@ -1686,11 +1678,11 @@ mod tests {
         let mut v = vec![Backend::Portable];
         #[cfg(target_arch = "x86_64")]
         {
-            if simd::avx2_supported() {
-                v.push(Backend::Avx2);
+            if let Some(cpu) = crate::cpu::Avx2::detect() {
+                v.push(Backend::Avx2(cpu));
             }
-            if simd::avx512_supported() {
-                v.push(Backend::Avx512);
+            if let Some(cpu) = crate::cpu::Avx512Bw::detect() {
+                v.push(Backend::Avx512(cpu));
             }
         }
         v

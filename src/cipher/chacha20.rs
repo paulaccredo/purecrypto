@@ -329,12 +329,13 @@ impl ChaCha20 {
     /// # Safety
     /// `p` must be valid for 1024 bytes of reads and writes, the counter
     /// must not wrap within the pass, and the caller must be compiled with
-    /// AVX-512F.
+    /// AVX-512F (the token proves the CPU has it).
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     #[allow(unsafe_code)]
     pub(super) unsafe fn xor_pass_avx512<H: FnMut(usize)>(
         &self,
+        _cpu: crate::cpu::Avx512f,
         nonce: &[u8; 12],
         counter: u32,
         p: *mut u8,
@@ -370,16 +371,22 @@ impl ChaCha20 {
         // harness's forced-portable mode. Every choice here depends only on
         // the public buffer length.
         #[cfg(target_arch = "x86_64")]
-        let (done, mut block_counter) = if buf.len() > 64 && simd512::supported() {
-            simd512::apply_keystream(&self.key, nonce, counter, buf)
-        } else if buf.len() > 128 && simd::supported() {
-            simd::apply_keystream(&self.key, nonce, counter, buf)
+        let (done, mut block_counter) = if buf.len() > 64
+            && let Some(cpu) = simd512::detect()
+        {
+            simd512::apply_keystream(cpu, &self.key, nonce, counter, buf)
+        } else if buf.len() > 128
+            && let Some(cpu) = simd::detect()
+        {
+            simd::apply_keystream(cpu, &self.key, nonce, counter, buf)
         } else {
             (0, counter)
         };
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let (done, mut block_counter) = if buf.len() > 128 && neon::supported() {
-            neon::apply_keystream(&self.key, nonce, counter, buf)
+        let (done, mut block_counter) = if buf.len() > 128
+            && let Some(cpu) = neon::detect()
+        {
+            neon::apply_keystream(cpu, &self.key, nonce, counter, buf)
         } else {
             (0, counter)
         };
@@ -486,10 +493,11 @@ impl XChaCha20 {
 #[allow(unsafe_code)]
 mod simd512 {
     use super::CONSTANTS;
+    use crate::cpu::Avx512f;
     use core::arch::x86_64::*;
 
-    pub(super) fn supported() -> bool {
-        !crate::ct::force_portable() && crate::cpu::avx512f()
+    pub(super) fn detect() -> Option<Avx512f> {
+        Avx512f::detect().filter(|_| !crate::ct::force_portable())
     }
 
     /// Best-effort wipe of vectors that live in memory: volatile stores plus
@@ -648,12 +656,13 @@ mod simd512 {
     }
 
     pub(super) fn apply_keystream(
+        _cpu: Avx512f,
         key: &[u32; 8],
         nonce: &[u8; 12],
         counter: u32,
         buf: &mut [u8],
     ) -> (usize, u32) {
-        // SAFETY: `supported()` (checked by the caller) confirmed AVX-512F.
+        // SAFETY: `_cpu` proves AVX-512F.
         unsafe { apply_keystream_avx512(key, nonce, counter, buf) }
     }
 
@@ -727,10 +736,11 @@ mod simd512 {
 #[allow(unsafe_code)]
 mod simd {
     use super::CONSTANTS;
+    use crate::cpu::Avx2;
     use core::arch::x86_64::*;
 
-    pub(super) fn supported() -> bool {
-        !crate::ct::force_portable() && crate::cpu::avx2()
+    pub(super) fn detect() -> Option<Avx2> {
+        Avx2::detect().filter(|_| !crate::ct::force_portable())
     }
 
     /// Best-effort wipe of vectors that live in memory (volatile stores plus
@@ -857,12 +867,13 @@ mod simd {
     /// tail of at most two blocks, which is left for the caller's scalar
     /// loop. Returns the bytes done and the counter to resume from.
     pub(super) fn apply_keystream(
+        _cpu: Avx2,
         key: &[u32; 8],
         nonce: &[u8; 12],
         counter: u32,
         buf: &mut [u8],
     ) -> (usize, u32) {
-        // SAFETY: `supported()` (checked by the caller) confirmed AVX2.
+        // SAFETY: `_cpu` proves AVX2.
         unsafe { apply_keystream_avx2(key, &super::nonce_words(nonce), counter, buf) }
     }
 
@@ -953,10 +964,11 @@ fn nonce_words(nonce: &[u8; 12]) -> [u32; 3] {
 #[allow(unsafe_code)]
 mod neon {
     use super::CONSTANTS;
+    use crate::cpu::Neon;
     use core::arch::aarch64::*;
 
-    pub(super) fn supported() -> bool {
-        !crate::ct::force_portable() && crate::cpu::neon()
+    pub(super) fn detect() -> Option<Neon> {
+        Neon::detect().filter(|_| !crate::ct::force_portable())
     }
 
     #[inline(always)]
@@ -1095,13 +1107,13 @@ mod neon {
     /// most 128 bytes, left for the caller's scalar loop (for a tail that
     /// short, a 4-wide pass would mostly compute discarded blocks).
     pub(super) fn apply_keystream(
+        _cpu: Neon,
         key: &[u32; 8],
         nonce: &[u8; 12],
         counter: u32,
         buf: &mut [u8],
     ) -> (usize, u32) {
-        // SAFETY: the only caller checks `supported()`, which established
-        // NEON via `crate::cpu::neon()`, and the kernel's pointer arithmetic
+        // SAFETY: `_cpu` proves NEON, and the kernel's pointer arithmetic
         // stays inside `buf` and its own scratch.
         unsafe { apply_keystream_neon(key, nonce, counter, buf) }
     }
@@ -1205,9 +1217,9 @@ mod tests {
     #[test]
     fn neon_matches_scalar() {
         use alloc::vec::Vec;
-        if !super::neon::supported() {
+        let Some(cpu) = super::neon::detect() else {
             return;
-        }
+        };
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
         let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(3));
         let c = ChaCha20::new(&key);
@@ -1229,7 +1241,8 @@ mod tests {
                 // The kernel directly, with its scalar-finished tail: it must
                 // report the right resume point and leave under 128 bytes.
                 let mut w = base.clone();
-                let (done, mut next) = super::neon::apply_keystream(&c.key, &nonce, ctr, &mut w);
+                let (done, mut next) =
+                    super::neon::apply_keystream(cpu, &c.key, &nonce, ctr, &mut w);
                 assert!(len - done <= 128, "neon tail len={len} done={done}");
                 assert_eq!(next, ctr.wrapping_add(done.div_ceil(64) as u32));
                 for block in w[done..].chunks_mut(64) {
@@ -1552,13 +1565,13 @@ only one tip for the future, sunscreen would be it.";
         // the dispatcher never reaches the AVX2 kernel, so going through it
         // would leave the 8-wide path untested there (and vice versa).
         let mut ran_any = false;
-        if super::simd::supported() {
+        if super::simd::detect().is_some() {
             std::eprintln!("chacha20: RUNNING avx2 8-wide kernel vs scalar");
             ran_any = true;
         } else {
             std::eprintln!("chacha20: SKIPPED avx2 (no AVX2 on this CPU)");
         }
-        if super::simd512::supported() {
+        if super::simd512::detect().is_some() {
             std::eprintln!("chacha20: RUNNING avx512 16-wide kernel vs scalar");
             ran_any = true;
         } else {
@@ -1611,14 +1624,14 @@ only one tip for the future, sunscreen would be it.";
                     }
                     assert_eq!(w, scalar, "{name} len={len} ctr={ctr}");
                 };
-                if super::simd::supported() {
+                if let Some(cpu) = super::simd::detect() {
                     check("avx2", 128, &|w| {
-                        super::simd::apply_keystream(&c.key, &nonce, ctr, w)
+                        super::simd::apply_keystream(cpu, &c.key, &nonce, ctr, w)
                     });
                 }
-                if super::simd512::supported() {
+                if let Some(cpu) = super::simd512::detect() {
                     check("avx512", 64, &|w| {
-                        super::simd512::apply_keystream(&c.key, &nonce, ctr, w)
+                        super::simd512::apply_keystream(cpu, &c.key, &nonce, ctr, w)
                     });
                 }
                 // ...and the dispatcher, which must agree with both.

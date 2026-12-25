@@ -70,13 +70,17 @@ impl Poly1305 {
         // partial block) falls through to the scalar paths. Control flow
         // depends only on the public message length.
         #[cfg(target_arch = "x86_64")]
-        if data.len() >= ifma::MIN_LEN && ifma::supported() {
+        if data.len() >= ifma::MIN_LEN
+            && let Some(cpu) = ifma::detect()
+        {
             let vec_len = data.len() & !127;
-            ifma::blocks(&mut self.st, &data[..vec_len]);
+            ifma::blocks(cpu, &mut self.st, &data[..vec_len]);
             data = &data[vec_len..];
-        } else if data.len() >= simd::MIN_LEN && simd::supported() {
+        } else if data.len() >= simd::MIN_LEN
+            && let Some(cpu) = simd::detect()
+        {
             let vec_len = data.len() & !127;
-            simd::blocks(self, &data[..vec_len]);
+            simd::blocks(cpu, self, &data[..vec_len]);
             data = &data[vec_len..];
         }
 
@@ -115,15 +119,15 @@ impl Poly1305 {
     /// so AVX-512F) is available and the state is block-aligned. Public
     /// facts only.
     #[cfg(target_arch = "x86_64")]
-    pub(super) fn stitch_ready(&self) -> bool {
-        self.leftover == 0 && ifma::supported()
+    pub(super) fn stitch_ready(&self) -> Option<crate::cpu::Avx512Ifma> {
+        ifma::detect().filter(|_| self.leftover == 0)
     }
 
     /// Starts ChaCha20-Poly1305's stitched loop (see [`ifma::Stitch`]).
     /// Only valid once [`stitch_ready`](Self::stitch_ready) said so.
     #[cfg(target_arch = "x86_64")]
-    pub(super) fn stitch(&mut self) -> ifma::Stitch<'_> {
-        debug_assert!(self.stitch_ready());
+    pub(super) fn stitch(&mut self, _cpu: crate::cpu::Avx512Ifma) -> ifma::Stitch<'_> {
+        debug_assert!(self.stitch_ready().is_some());
         ifma::Stitch::new(&mut self.st)
     }
 
@@ -656,6 +660,7 @@ mod imp {
 #[allow(unsafe_code)]
 pub(super) mod ifma {
     use super::imp;
+    use crate::cpu::Avx512Ifma;
     use crate::zeroize::Zeroize;
     use core::arch::x86_64::*;
 
@@ -670,14 +675,14 @@ pub(super) mod ifma {
     const M44: i64 = 0x0fff_ffff_ffff;
     const M42: i64 = 0x03ff_ffff_ffff;
 
-    pub(super) fn supported() -> bool {
-        !crate::ct::force_portable() && crate::cpu::avx512ifma()
+    pub(super) fn detect() -> Option<Avx512Ifma> {
+        Avx512Ifma::detect().filter(|_| !crate::ct::force_portable())
     }
 
     /// Absorbs `data` (a non-empty multiple of 128 bytes) into `st`.
-    pub(super) fn blocks(st: &mut imp::State, data: &[u8]) {
+    pub(super) fn blocks(_cpu: Avx512Ifma, st: &mut imp::State, data: &[u8]) {
         debug_assert!(!data.is_empty() && data.len().is_multiple_of(128));
-        // SAFETY: `supported()` (checked by the caller) confirmed AVX-512F
+        // SAFETY: `_cpu` proves AVX-512F
         // and AVX-512 IFMA.
         unsafe { blocks_ifma(st, data) }
     }
@@ -1043,6 +1048,7 @@ pub(super) mod ifma {
 #[allow(unsafe_code)]
 mod simd {
     use super::Poly1305;
+    use crate::cpu::Avx2;
     use core::arch::x86_64::*;
 
     /// Below this many bytes the scalar path wins (power precomputation and
@@ -1051,14 +1057,14 @@ mod simd {
 
     const MASK26: u64 = 0x03ff_ffff;
 
-    pub(super) fn supported() -> bool {
-        !crate::ct::force_portable() && crate::cpu::avx2()
+    pub(super) fn detect() -> Option<Avx2> {
+        Avx2::detect().filter(|_| !crate::ct::force_portable())
     }
 
     /// Absorbs `data` (a non-empty multiple of 128 bytes) into `st.h`.
-    pub(super) fn blocks(st: &mut Poly1305, data: &[u8]) {
+    pub(super) fn blocks(_cpu: Avx2, st: &mut Poly1305, data: &[u8]) {
         debug_assert!(!data.is_empty() && data.len().is_multiple_of(128));
-        // SAFETY: `supported()` (checked by the caller) confirmed AVX2.
+        // SAFETY: `_cpu` proves AVX2.
         unsafe { blocks_avx2(st, data) }
     }
 
@@ -1472,8 +1478,8 @@ mod tests {
     #[test]
     fn simd_matches_scalar() {
         use alloc::vec::Vec;
-        let ifma = super::ifma::supported();
-        let avx2 = super::simd::supported();
+        let ifma = super::ifma::detect().is_some();
+        let avx2 = super::simd::detect().is_some();
         for (name, on) in [("avx512-ifma 4x8-way", ifma), ("avx2 2x4-way", avx2)] {
             if on {
                 std::eprintln!("poly1305: RUNNING {name} kernel vs scalar");
@@ -1509,8 +1515,16 @@ mod tests {
             let vec_len = rest.len() & !127;
             if vec_len > 0 {
                 match tier {
-                    0 => super::ifma::blocks(&mut p.st, &rest[..vec_len]),
-                    _ => super::simd::blocks(&mut p, &rest[..vec_len]),
+                    0 => super::ifma::blocks(
+                        super::ifma::detect().unwrap(),
+                        &mut p.st,
+                        &rest[..vec_len],
+                    ),
+                    _ => super::simd::blocks(
+                        super::simd::detect().unwrap(),
+                        &mut p,
+                        &rest[..vec_len],
+                    ),
                 }
             }
             for chunk in rest[vec_len..].chunks(48) {

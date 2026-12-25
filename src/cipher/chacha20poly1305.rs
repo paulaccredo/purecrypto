@@ -82,13 +82,16 @@ impl ChaCha20Poly1305 {
     /// against the counter limit.
     #[cfg(target_arch = "x86_64")]
     fn stitched(&self, mac: &mut Poly1305, nonce: &[u8; 12], buf: &mut [u8], open: bool) -> usize {
-        if buf.len() < 1024 || !mac.stitch_ready() {
+        if buf.len() < 1024 {
             return 0;
         }
-        // SAFETY: `stitch_ready` confirmed AVX-512F and AVX-512 IFMA.
+        let Some(cpu) = mac.stitch_ready() else {
+            return 0;
+        };
+        // SAFETY: the token proves AVX-512F and AVX-512 IFMA.
         #[allow(unsafe_code)]
         unsafe {
-            stitched_avx512(&self.cipher, mac, nonce, buf, open)
+            stitched_avx512(cpu, &self.cipher, mac, nonce, buf, open)
         }
     }
 
@@ -239,13 +242,13 @@ impl ChaCha20Poly1305 {
 /// Returns the bytes covered.
 ///
 /// # Safety
-/// The CPU must support AVX-512F and AVX-512 IFMA, `mac` must be
-/// [`stitch_ready`](Poly1305::stitch_ready), and the 32-bit block counter
-/// must not wrap over `buf`.
+/// `mac` must be [`stitch_ready`](Poly1305::stitch_ready), and the 32-bit
+/// block counter must not wrap over `buf`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512ifma")]
 #[allow(unsafe_code)]
 unsafe fn stitched_avx512(
+    cpu: crate::cpu::Avx512Ifma,
     cipher: &ChaCha20,
     mac: &mut Poly1305,
     nonce: &[u8; 12],
@@ -254,7 +257,7 @@ unsafe fn stitched_avx512(
 ) -> usize {
     unsafe {
         let n = buf.len() & !1023;
-        let mut s = mac.stitch();
+        let mut s = mac.stitch(cpu);
         // All accesses go through this one pointer: chunk `i` is written
         // while chunk `i − 1` is read.
         let base = buf.as_mut_ptr();
@@ -262,14 +265,14 @@ unsafe fn stitched_avx512(
             let p = base.add(1024 * i);
             let ctr = 1 + 16 * i as u32;
             if open {
-                cipher.xor_pass_avx512(nonce, ctr, p, &mut |dr| {
+                cipher.xor_pass_avx512(cpu.avx512f(), nonce, ctr, p, &mut |dr| {
                     if (1..9).contains(&dr) {
                         s.absorb(p.add(128 * (dr - 1)));
                     }
                 });
             } else {
                 let prev = p.wrapping_sub(1024);
-                cipher.xor_pass_avx512(nonce, ctr, p, &mut |dr| {
+                cipher.xor_pass_avx512(cpu.avx512f(), nonce, ctr, p, &mut |dr| {
                     if i > 0 && (1..9).contains(&dr) {
                         s.absorb(prev.add(128 * (dr - 1)));
                     }
@@ -334,7 +337,10 @@ only one tip for the future, sunscreen would be it.",
     fn matches_two_pass_reference() {
         use alloc::vec::Vec;
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        if super::super::poly1305::Poly1305::new(&[0; 32]).stitch_ready() {
+        if super::super::poly1305::Poly1305::new(&[0; 32])
+            .stitch_ready()
+            .is_some()
+        {
             std::eprintln!("chacha20poly1305: RUNNING stitched avx512-ifma loop vs reference");
         } else {
             std::eprintln!("chacha20poly1305: SKIPPED stitched loop (no AVX-512 IFMA here)");

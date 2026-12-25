@@ -349,6 +349,30 @@ token! {
 }
 
 token! {
+    /// AVX2.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Avx2 = avx2
+}
+
+token! {
+    /// AVX-512 Foundation.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Avx512f = avx512f
+}
+
+token! {
+    /// AVX-512 IFMA: `avx512f,avx512ifma`.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Avx512Ifma = avx512ifma
+}
+
+token! {
+    /// Advanced SIMD.
+    #[cfg(target_arch = "aarch64")]
+    Neon = neon
+}
+
+token! {
     /// `avx2,bmi1,bmi2`.
     #[cfg(target_arch = "x86_64")]
     Avx2Bmi = avx2, bmi1, bmi2
@@ -358,6 +382,12 @@ token! {
     /// `avx2,avx512f,avx512vl,bmi1,bmi2`.
     #[cfg(target_arch = "x86_64")]
     Avx2BmiVl = avx2, avx512vl, bmi1, bmi2
+}
+
+token! {
+    /// AVX-512 Byte and Word: `avx512f,avx512bw`.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Avx512Bw = avx512bw
 }
 
 token! {
@@ -376,6 +406,16 @@ token! {
     /// FEAT_SHA512.
     #[cfg(target_arch = "aarch64")]
     Sha512 = sha3
+}
+
+/// The IFMA probe includes AVX-512 Foundation.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl Avx512Ifma {
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn avx512f(self) -> Avx512f {
+        Avx512f(())
+    }
 }
 
 /// aarch64 feature probe: the OS's answer with `std`, the compile-time target
