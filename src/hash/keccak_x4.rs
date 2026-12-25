@@ -50,28 +50,17 @@ pub(crate) const LANES2: usize = 2;
 /// Whether the 2-way aarch64 Keccak backend is available on this CPU
 /// (FEAT_SHA3; `false` elsewhere).
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn supported2() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha3()
-}
-#[cfg(not(target_arch = "aarch64"))]
-#[allow(dead_code)]
-pub(crate) fn supported2() -> bool {
-    false
+pub(crate) fn detect2() -> Option<crate::cpu::Sha3> {
+    crate::cpu::Sha3::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Keccak-p[1600, `rounds`] applied to two interleaved states: lane `i` of
 /// stream `l` lives at `state[2 * i + l]`.
 ///
-/// Callers are expected to have checked [`supported2`]; this re-checks the
-/// (cached) CPU feature flag and panics rather than executing the kernel on
-/// a CPU without FEAT_SHA3, so the function is safe to call unconditionally.
+/// `cpu` proves that the CPU has the instructions, so the call is safe.
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn keccak_p_x2(state: &mut [u64; 50], rounds: usize) {
-    assert!(
-        supported2(),
-        "keccak_p_x2 called on a CPU without FEAT_SHA3; check supported2() first"
-    );
-    // SAFETY: `supported2()` just confirmed FEAT_SHA3 on this CPU, and the
+pub(crate) fn keccak_p_x2(_cpu: crate::cpu::Sha3, state: &mut [u64; 50], rounds: usize) {
+    // SAFETY: `_cpu` proves FEAT_SHA3 on this CPU, and the
     // kernel has no other preconditions (the array type fixes the length).
     unsafe { neon_sha3::keccak_p_x2(state, rounds) }
 }
@@ -83,27 +72,17 @@ const MAX_STATE: usize = 25 * LANES8;
 
 /// Whether the 8-way Keccak backend is available on this CPU.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn supported8() -> bool {
-    !crate::ct::force_portable() && crate::cpu::avx512f()
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) fn supported8() -> bool {
-    false
+pub(crate) fn detect8() -> Option<crate::cpu::Avx512f> {
+    crate::cpu::Avx512f::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Keccak-p[1600, `rounds`] applied to eight interleaved states: lane `i` of
 /// stream `l` lives at `state[8 * i + l]`.
 ///
-/// Callers are expected to have checked [`supported8`]; this re-checks the
-/// (cached) CPU feature flag and panics rather than executing the kernel on
-/// a CPU without AVX-512F, so the function is safe to call unconditionally.
+/// `cpu` proves that the CPU has the instructions, so the call is safe.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn keccak_p_x8(state: &mut [u64; MAX_STATE], rounds: usize) {
-    assert!(
-        supported8(),
-        "keccak_p_x8 called on a CPU without AVX-512F; check supported8() first"
-    );
-    // SAFETY: `supported8()` just confirmed AVX-512F on this CPU, and the
+pub(crate) fn keccak_p_x8(_cpu: crate::cpu::Avx512f, state: &mut [u64; MAX_STATE], rounds: usize) {
+    // SAFETY: `_cpu` proves AVX-512F on this CPU, and the
     // kernel has no other preconditions (the array type fixes the length).
     unsafe { avx512::keccak_p_x8(state, rounds) }
 }
@@ -113,27 +92,17 @@ pub(crate) const MAX_RATE: usize = 168;
 
 /// Whether the 4-way Keccak backend is available on this CPU.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::avx2()
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) fn supported() -> bool {
-    false
+pub(crate) fn detect() -> Option<crate::cpu::Avx2> {
+    crate::cpu::Avx2::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Keccak-p[1600, `rounds`] applied to four interleaved states: lane `i` of
 /// stream `l` lives at `state[4 * i + l]`.
 ///
-/// Callers are expected to have checked [`supported`]; this re-checks the
-/// (cached) CPU feature flag and panics rather than executing the kernel on
-/// a CPU without AVX2, so the function is safe to call unconditionally.
+/// `cpu` proves that the CPU has the instructions, so the call is safe.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn keccak_p_x4(state: &mut [u64; 100], rounds: usize) {
-    assert!(
-        supported(),
-        "keccak_p_x4 called on a CPU without AVX2; check supported() first"
-    );
-    // SAFETY: `supported()` just confirmed AVX2 on this CPU, and the kernel
+pub(crate) fn keccak_p_x4(_cpu: crate::cpu::Avx2, state: &mut [u64; 100], rounds: usize) {
+    // SAFETY: `_cpu` proves AVX2 on this CPU, and the kernel
     // has no other preconditions (the array type fixes the length).
     unsafe { avx2::keccak_p_x4(state, rounds) }
 }
@@ -467,7 +436,40 @@ mod neon_sha3 {
 /// is always sized for the widest kernel and only its `25 * L` prefix is
 /// used, because `[u64; 25 * L]` needs unstable generic-const-expressions to
 /// spell.
+/// Proof that the CPU can run the `L`-lane kernel, see [`Lanes::detect`].
+#[derive(Clone, Copy)]
+pub(crate) struct Lanes<const L: usize>(Kernel);
+
+/// The kernel behind a [`Lanes`] token.
+#[derive(Clone, Copy)]
+enum Kernel {
+    #[cfg(target_arch = "x86_64")]
+    Avx2(crate::cpu::Avx2),
+    #[cfg(target_arch = "x86_64")]
+    Avx512(crate::cpu::Avx512f),
+    #[cfg(target_arch = "aarch64")]
+    Sha3(crate::cpu::Sha3),
+}
+
+impl<const L: usize> Lanes<L> {
+    /// The token of the `L`-lane kernel, `None` where it cannot run.
+    pub(crate) fn detect() -> Option<Self> {
+        let kernel = match L {
+            #[cfg(target_arch = "x86_64")]
+            LANES => detect().map(Kernel::Avx2),
+            #[cfg(target_arch = "x86_64")]
+            LANES8 => detect8().map(Kernel::Avx512),
+            #[cfg(target_arch = "aarch64")]
+            LANES2 => detect2().map(Kernel::Sha3),
+            _ => None::<Kernel>,
+        };
+        kernel.map(Lanes)
+    }
+}
+
 pub(crate) struct KeccakXn<const L: usize> {
+    /// The kernel that permutes the states.
+    lanes: Lanes<L>,
     /// Interleaved states: lane `i` of stream `l` at `L * i + l`.
     state: [u64; MAX_STATE],
     rate: usize,
@@ -480,10 +482,6 @@ impl<const L: usize> KeccakXn<L> {
     /// Absorbs `msgs[l]` into stream `l` with domain-separation byte `pad`.
     /// Each message must be shorter than `rate` (a single padded block).
     ///
-    /// Callers must have checked [`supported`] (for `L == LANES`),
-    /// [`supported8`] (for `L == LANES8`) or [`supported2`] (for
-    /// `L == LANES2`).
-    ///
     /// # Panics
     ///
     /// Panics unless `rate` is a multiple of 8 no larger than [`MAX_RATE`] and
@@ -493,7 +491,7 @@ impl<const L: usize> KeccakXn<L> {
     /// with no domain separation and non-injective padding that diverges from
     /// the scalar [`super::keccak::Keccak`] on AVX2/AVX-512 hosts only. They run
     /// once per sponge, not per block, so the cost is nil.
-    pub(crate) fn new(rate: usize, msgs: [&[u8]; L], pad: u8) -> Self {
+    pub(crate) fn new(lanes: Lanes<L>, rate: usize, msgs: [&[u8]; L], pad: u8) -> Self {
         assert!(
             rate <= MAX_RATE && rate.is_multiple_of(8),
             "Keccak rate must be a multiple of 8 and at most MAX_RATE"
@@ -502,6 +500,7 @@ impl<const L: usize> KeccakXn<L> {
         // in afterwards) so no stray copy of the un-permuted, secret-bearing
         // state is left behind on the stack; `me` is wiped on drop.
         let mut me = KeccakXn {
+            lanes,
             state: [0u64; MAX_STATE],
             rate,
             fresh: true,
@@ -529,24 +528,23 @@ impl<const L: usize> KeccakXn<L> {
 
     /// Applies the 24-round permutation with the kernel matching `L`.
     fn permute(&mut self) {
-        match L {
+        match self.lanes.0 {
             #[cfg(target_arch = "x86_64")]
-            LANES => {
+            Kernel::Avx2(cpu) => {
                 let st: &mut [u64; 25 * LANES] = (&mut self.state[..25 * LANES])
                     .try_into()
                     .expect("prefix is exactly 25 * LANES words");
-                keccak_p_x4(st, 24);
+                keccak_p_x4(cpu, st, 24);
             }
             #[cfg(target_arch = "x86_64")]
-            LANES8 => keccak_p_x8(&mut self.state, 24),
+            Kernel::Avx512(cpu) => keccak_p_x8(cpu, &mut self.state, 24),
             #[cfg(target_arch = "aarch64")]
-            LANES2 => {
+            Kernel::Sha3(cpu) => {
                 let st: &mut [u64; 25 * LANES2] = (&mut self.state[..25 * LANES2])
                     .try_into()
                     .expect("prefix is exactly 25 * LANES2 words");
-                keccak_p_x2(st, 24);
+                keccak_p_x2(cpu, st, 24);
             }
-            _ => unreachable!("no Keccak kernel of this lane count on this architecture"),
         }
     }
 
@@ -603,11 +601,15 @@ mod tests {
     fn keccak_p_x2_matches_scalar() {
         std::eprintln!(
             "keccak_p_x2: sha3={}",
-            if supported2() { "RUNNING" } else { "SKIPPED" },
+            if detect2().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            },
         );
-        if !supported2() {
+        let Some(cpu) = detect2() else {
             return;
-        }
+        };
         let mut seed = 0x1234_5678_9abc_def0u64;
         for trial in 0..60 {
             let rounds = [24usize, 12, 14][trial % 3];
@@ -619,7 +621,7 @@ mod tests {
                     interleaved[LANES2 * i + l] = *w;
                 }
             }
-            keccak_p_x2(&mut interleaved, rounds);
+            keccak_p_x2(cpu, &mut interleaved, rounds);
             for (l, st) in scalar.iter_mut().enumerate() {
                 keccak_p(st, rounds);
                 for (i, w) in st.iter().enumerate() {
@@ -640,12 +642,20 @@ mod tests {
     fn keccak_p_x4_matches_scalar() {
         std::eprintln!(
             "keccak_mb: avx2={} avx512={}",
-            if supported() { "RUNNING" } else { "SKIPPED" },
-            if supported8() { "RUNNING" } else { "SKIPPED" },
+            if detect().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            },
+            if detect8().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            },
         );
-        if !supported() {
+        let Some(cpu) = detect() else {
             return;
-        }
+        };
         let mut seed = 0x1234_5678_9abc_def0u64;
         for trial in 0..50 {
             let rounds = if trial % 2 == 0 { 24 } else { 12 };
@@ -657,7 +667,7 @@ mod tests {
                     interleaved[4 * i + l] = *w;
                 }
             }
-            keccak_p_x4(&mut interleaved, rounds);
+            keccak_p_x4(cpu, &mut interleaved, rounds);
             for (l, st) in scalar.iter_mut().enumerate() {
                 keccak_p(st, rounds);
                 for (i, w) in st.iter().enumerate() {
@@ -676,16 +686,16 @@ mod tests {
     #[test]
     fn keccak_sponge_matches_scalar_shake() {
         #[cfg(target_arch = "x86_64")]
-        if supported() {
-            sponge_matches_scalar::<LANES>();
+        if let Some(lanes) = Lanes::<LANES>::detect() {
+            sponge_matches_scalar(lanes);
         }
         #[cfg(target_arch = "x86_64")]
-        if supported8() {
-            sponge_matches_scalar::<LANES8>();
+        if let Some(lanes) = Lanes::<LANES8>::detect() {
+            sponge_matches_scalar(lanes);
         }
         #[cfg(target_arch = "aarch64")]
-        if supported2() {
-            sponge_matches_scalar::<LANES2>();
+        if let Some(lanes) = Lanes::<LANES2>::detect() {
+            sponge_matches_scalar(lanes);
         }
     }
 
@@ -695,6 +705,12 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     const TEST_LANES: usize = LANES2;
 
+    /// The token of `TEST_LANES`. The panic tests need a CPU that has it.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn test_lanes() -> Lanes<TEST_LANES> {
+        Lanes::detect().expect("each message length check needs a kernel")
+    }
+
     /// A message at least as long as the rate would push the domain byte past
     /// `block[..rate]`, dropping domain separation entirely. The check must
     /// fire in release builds too, so it is a real `assert!`.
@@ -703,7 +719,7 @@ mod tests {
     fn absorb_rejects_message_at_or_above_rate() {
         let msg = [0u8; 136];
         let msgs: [&[u8]; TEST_LANES] = [&msg[..]; TEST_LANES];
-        let _ = KeccakXn::<TEST_LANES>::new(136, msgs, 0x1F);
+        let _ = KeccakXn::new(test_lanes(), 136, msgs, 0x1F);
     }
 
     /// Likewise for a rate the interleaved block buffer cannot hold.
@@ -712,15 +728,15 @@ mod tests {
     fn absorb_rejects_oversized_rate() {
         let msg = [0u8; 4];
         let msgs: [&[u8]; TEST_LANES] = [&msg[..]; TEST_LANES];
-        let _ = KeccakXn::<TEST_LANES>::new(MAX_RATE + 8, msgs, 0x1F);
+        let _ = KeccakXn::new(test_lanes(), MAX_RATE + 8, msgs, 0x1F);
     }
 
-    fn sponge_matches_scalar<const L: usize>() {
+    fn sponge_matches_scalar<const L: usize>(lanes: Lanes<L>) {
         for &(rate, pad) in &[(168usize, 0x1Fu8), (136, 0x1F)] {
             let msgs_buf: [[u8; 34]; L] =
                 core::array::from_fn(|l| core::array::from_fn(|i| (l * 37 + i) as u8));
             let msgs: [&[u8]; L] = core::array::from_fn(|l| &msgs_buf[l][..]);
-            let mut x = KeccakXn::<L>::new(rate, msgs, pad);
+            let mut x = KeccakXn::new(lanes, rate, msgs, pad);
             let mut blocks = [[0u8; MAX_RATE]; L];
             let mut scalars: [crate::hash::keccak::Keccak; L] = core::array::from_fn(|l| {
                 let mut k = crate::hash::keccak::Keccak::new(rate);
@@ -762,11 +778,15 @@ mod tests_x8 {
     fn keccak_p_x8_matches_scalar() {
         std::eprintln!(
             "keccak_p_x8: avx512={}",
-            if supported8() { "RUNNING" } else { "SKIPPED" },
+            if detect8().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            },
         );
-        if !supported8() {
+        let Some(cpu) = detect8() else {
             return;
-        }
+        };
         let mut seed = 0x0f1e_2d3c_4b5a_6978u64;
         for trial in 0..50 {
             let rounds = if trial % 2 == 0 { 24 } else { 12 };
@@ -778,7 +798,7 @@ mod tests_x8 {
                     interleaved[LANES8 * i + l] = *w;
                 }
             }
-            keccak_p_x8(&mut interleaved, rounds);
+            keccak_p_x8(cpu, &mut interleaved, rounds);
             for (l, st) in scalar.iter_mut().enumerate() {
                 keccak_p(st, rounds);
                 for (i, w) in st.iter().enumerate() {

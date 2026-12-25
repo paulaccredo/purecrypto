@@ -60,6 +60,7 @@ const K12_CHUNK: usize = 8192;
 /// paired and the scalar leaf paths through `feed`).
 #[cfg(all(feature = "std", target_arch = "aarch64"))]
 fn leaf_pair_cvs<const RATE: usize, const CV: usize>(
+    cpu: crate::cpu::Sha3,
     rounds: usize,
     a: &[u8],
     b: &[u8],
@@ -74,7 +75,7 @@ fn leaf_pair_cvs<const RATE: usize, const CV: usize>(
             st[2 * i] ^= u64::from_le_bytes(a[o..o + 8].try_into().unwrap());
             st[2 * i + 1] ^= u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         }
-        keccak_p_x2(&mut st, rounds);
+        keccak_p_x2(cpu, &mut st, rounds);
         off += RATE;
     }
     // The final (partial) block with `pad10*1` under the leaf domain byte.
@@ -91,7 +92,7 @@ fn leaf_pair_cvs<const RATE: usize, const CV: usize>(
         st[2 * i] ^= u64::from_le_bytes(pa[8 * i..8 * i + 8].try_into().unwrap());
         st[2 * i + 1] ^= u64::from_le_bytes(pb[8 * i..8 * i + 8].try_into().unwrap());
     }
-    keccak_p_x2(&mut st, rounds);
+    keccak_p_x2(cpu, &mut st, rounds);
     let mut cva = [0u8; CV];
     let mut cvb = [0u8; CV];
     for i in 0..CV / 8 {
@@ -238,10 +239,11 @@ impl<'a> KangarooTwelve<'a> {
                 #[cfg(all(feature = "std", target_arch = "aarch64"))]
                 if self.leaf_len == 0
                     && data.len() >= 2 * K12_CHUNK
-                    && super::keccak_x4::supported2()
+                    && let Some(cpu) = super::keccak_x4::detect2()
                 {
                     let (pair, rest) = data.split_at(2 * K12_CHUNK);
                     let (cva, cvb) = leaf_pair_cvs::<TS128_RATE, 32>(
+                        cpu,
                         ROUNDS,
                         &pair[..K12_CHUNK],
                         &pair[K12_CHUNK..],
@@ -388,10 +390,11 @@ impl<'a> MarsupilamiFourteen<'a> {
                 #[cfg(all(feature = "std", target_arch = "aarch64"))]
                 if self.leaf_len == 0
                     && data.len() >= 2 * K12_CHUNK
-                    && super::keccak_x4::supported2()
+                    && let Some(cpu) = super::keccak_x4::detect2()
                 {
                     let (pair, rest) = data.split_at(2 * K12_CHUNK);
                     let (cva, cvb) = leaf_pair_cvs::<TS256_RATE, M14_CV>(
+                        cpu,
                         M14_ROUNDS,
                         &pair[..K12_CHUNK],
                         &pair[K12_CHUNK..],

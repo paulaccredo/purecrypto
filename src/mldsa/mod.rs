@@ -401,14 +401,14 @@ fn matrix<const K: usize, const L: usize>(rho: &[u8]) -> [[Poly; L]; K] {
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        use crate::hash::keccak_x4::{LANES, LANES8, supported, supported8};
+        use crate::hash::keccak_x4::{LANES, LANES8, Lanes};
         // Widest kernel first, then the narrower one, then the scalar tail.
         macro_rules! batch {
-            ($w:expr) => {
+            ($lanes:expr, $w:expr) => {
                 while done + $w <= K * L {
                     let sr: [(u8, u8); $w] =
                         core::array::from_fn(|l| (((done + l) % L) as u8, ((done + l) / L) as u8));
-                    let polys = sample::sample_ntt_xn::<$w>(rho, sr);
+                    let polys = sample::sample_ntt_xn::<$w>($lanes, rho, sr);
                     for (l, p) in polys.into_iter().enumerate() {
                         a[(done + l) / L][(done + l) % L] = p;
                     }
@@ -416,11 +416,11 @@ fn matrix<const K: usize, const L: usize>(rho: &[u8]) -> [[Poly; L]; K] {
                 }
             };
         }
-        if supported8() {
-            batch!(LANES8);
+        if let Some(lanes) = Lanes::<LANES8>::detect() {
+            batch!(lanes, LANES8);
         }
-        if supported() {
-            batch!(LANES);
+        if let Some(lanes) = Lanes::<LANES>::detect() {
+            batch!(lanes, LANES);
         }
     }
 

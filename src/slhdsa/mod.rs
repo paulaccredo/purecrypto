@@ -363,7 +363,7 @@ macro_rules! shake_dispatch {
     ($f:ident::<$n:literal>($($a:expr),* $(,)?)) => {{
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
-            if crate::hash::keccak_x4::supported8() {
+            if crate::hash::keccak_x4::detect8().is_some() {
                 return $f::<$n, { crate::hash::keccak_x4::LANES8 }>($($a),*);
             }
         }
@@ -685,12 +685,10 @@ mod wots_shake_mb {
         debug_assert!(msg_len < RATE);
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
-            use crate::hash::keccak_x4::{
-                KeccakXn, LANES, LANES8, MAX_RATE, supported, supported8,
-            };
-            if (L == LANES && supported()) || (L == LANES8 && supported8()) {
+            use crate::hash::keccak_x4::{KeccakXn, Lanes, MAX_RATE};
+            if let Some(lanes) = Lanes::<L>::detect() {
                 let refs: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..msg_len]);
-                let mut x = KeccakXn::<L>::new(RATE, refs, 0x1F);
+                let mut x = KeccakXn::new(lanes, RATE, refs, 0x1F);
                 let mut blocks = [[0u8; MAX_RATE]; L];
                 x.squeeze_blocks(&mut blocks);
                 let out: [[u8; N]; L] =

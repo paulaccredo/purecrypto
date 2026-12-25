@@ -415,6 +415,12 @@ token! {
 }
 
 token! {
+    /// FEAT_SHA3, the aarch64 Keccak instructions.
+    #[cfg(target_arch = "aarch64")]
+    Sha3 = sha3
+}
+
+token! {
     /// SHA-NI: `sha,sse2,ssse3,sse4.1`.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Sha = sha_ni

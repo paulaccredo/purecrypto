@@ -49,6 +49,7 @@ fn gen_matrix_entry(seed: &[u8; 32], x: u8, y: u8, out: &mut Poly) {
 /// Callers must have checked `supported_lanes::<L>()`.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 fn gen_matrix_batched<const K: usize, const L: usize>(
+    lanes: crate::hash::keccak_x4::Lanes<L>,
     seed: &[u8; 32],
     transposed: bool,
     a: &mut [[Poly; K]; K],
@@ -69,7 +70,7 @@ fn gen_matrix_batched<const K: usize, const L: usize>(
             msg[33] = y;
         }
         let msgs_ref: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-        let mut xof = KeccakXn::<L>::new(XOF_BLOCK, msgs_ref, 0x1F);
+        let mut xof = KeccakXn::new(lanes, XOF_BLOCK, msgs_ref, 0x1F);
         let mut blocks = [[0u8; MAX_RATE]; L];
         let mut ctrs = [0usize; L];
         while ctrs.iter().any(|&c| c < N) {
@@ -100,14 +101,14 @@ fn gen_matrix<const K: usize>(seed: &[u8; 32], transposed: bool) -> [[Poly; K]; 
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        use crate::hash::keccak_x4::{LANES, LANES8, supported, supported8};
+        use crate::hash::keccak_x4::{LANES, LANES8, Lanes};
         // Widest kernel first, then the narrower one mops up what is left; the
         // scalar loop below takes the final `K² mod L` entries.
-        if supported8() {
-            done = gen_matrix_batched::<K, LANES8>(seed, transposed, &mut a, done);
+        if let Some(lanes) = Lanes::<LANES8>::detect() {
+            done = gen_matrix_batched::<K, LANES8>(lanes, seed, transposed, &mut a, done);
         }
-        if supported() {
-            done = gen_matrix_batched::<K, LANES>(seed, transposed, &mut a, done);
+        if let Some(lanes) = Lanes::<LANES>::detect() {
+            done = gen_matrix_batched::<K, LANES>(lanes, seed, transposed, &mut a, done);
         }
     }
 
@@ -150,7 +151,11 @@ fn getnoise<const ETA: usize>(seed: &[u8; 32], nonce: u8) -> Poly {
 /// state, so the secret seed sees the same bitwise-only pipeline as the
 /// scalar sponge; all buffers holding key-derived bytes are wiped.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
-fn getnoise_xn<const ETA: usize, const L: usize>(seed: &[u8; 32], nonces: [u8; L]) -> [Poly; L] {
+fn getnoise_xn<const ETA: usize, const L: usize>(
+    lanes: crate::hash::keccak_x4::Lanes<L>,
+    seed: &[u8; 32],
+    nonces: [u8; L],
+) -> [Poly; L] {
     use crate::hash::keccak_x4::{KeccakXn, MAX_RATE};
     /// The SHAKE256 rate.
     const RATE: usize = 136;
@@ -163,7 +168,7 @@ fn getnoise_xn<const ETA: usize, const L: usize>(seed: &[u8; 32], nonces: [u8; L
         msg[32] = nonces[l];
     }
     let msgs_ref: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-    let mut x4 = KeccakXn::<L>::new(RATE, msgs_ref, 0x1F);
+    let mut x4 = KeccakXn::new(lanes, RATE, msgs_ref, 0x1F);
 
     let mut bufs = [[0u8; 2 * RATE]; L];
     let mut blocks = [[0u8; MAX_RATE]; L];
@@ -196,19 +201,19 @@ fn fill_noise<const ETA: usize>(seed: &[u8; 32], base: u8, out: &mut [Poly]) {
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        use crate::hash::keccak_x4::{LANES, LANES8, supported, supported8};
-        if supported8() {
+        use crate::hash::keccak_x4::{LANES, LANES8, Lanes};
+        if let Some(lanes) = Lanes::<LANES8>::detect() {
             while idx + LANES8 <= out.len() {
                 let nonces = core::array::from_fn(|l| base + (idx + l) as u8);
-                let polys = getnoise_xn::<ETA, LANES8>(seed, nonces);
+                let polys = getnoise_xn::<ETA, LANES8>(lanes, seed, nonces);
                 out[idx..idx + LANES8].copy_from_slice(&polys);
                 idx += LANES8;
             }
         }
-        if supported() {
+        if let Some(lanes) = Lanes::<LANES>::detect() {
             while idx + LANES <= out.len() {
                 let nonces = core::array::from_fn(|l| base + (idx + l) as u8);
-                let polys = getnoise_xn::<ETA, LANES>(seed, nonces);
+                let polys = getnoise_xn::<ETA, LANES>(lanes, seed, nonces);
                 out[idx..idx + LANES].copy_from_slice(&polys);
                 idx += LANES;
             }
