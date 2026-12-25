@@ -1,6 +1,6 @@
-//! AES-NI hardware backend (x86_64).
+//! AES-NI hardware backend (x86 and x86_64).
 //!
-//! Uses the `aes` instruction-set extension via `core::arch::x86_64` intrinsics.
+//! Uses the `aes` instruction-set extension via `core::arch` intrinsics.
 //! These instructions are data-independent (constant-time) in hardware, so this
 //! backend preserves the crate's constant-time guarantee while running ~50×
 //! faster than the table-free software S-box.
@@ -13,6 +13,9 @@
 //! equivalent-inverse-cipher round keys on the fly with `aesimc`.
 #![allow(unsafe_code)]
 
+#[cfg(target_arch = "x86")]
+use core::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
 /// Loads round key `i` (the 16 bytes at `rk[i*16..]`) into a 128-bit register.

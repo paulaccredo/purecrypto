@@ -38,6 +38,9 @@
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
 
+#[cfg(target_arch = "x86")]
+use core::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
 /// The widest kernel tier this CPU can run (see the module docs).

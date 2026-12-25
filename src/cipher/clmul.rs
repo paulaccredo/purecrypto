@@ -19,11 +19,11 @@
 
 #[cfg(target_arch = "aarch64")]
 pub(super) use arm::{ctr_ghash_fused, gf_mul, ghash_blocks, polyval_blocks};
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(super) use x86::{gf_mul, polyval_blocks};
 
 /// Whether a hardware GHASH backend is available on this CPU.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) fn supported() -> bool {
     !crate::ct::force_portable()
         && crate::cpu::pclmulqdq()
@@ -61,8 +61,11 @@ pub(crate) unsafe fn clmul64(a: u64, b: u64) -> u128 {
     unsafe { core::arch::aarch64::vmull_p64(a, b) }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::*;
 
     /// Byte-reverses a 128-bit value. GCM blocks are big-endian; the reflected

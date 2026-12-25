@@ -5,11 +5,11 @@
 //! instructions may run, so the answer is the same everywhere and a `no_std`
 //! build gets the same hardware paths as a `std` one.
 //!
-//! - **x86_64**: `CPUID` (leaves 1 and 7) read through `core::arch`, cached in
-//!   an atomic after the first query. AVX/AVX2/AVX-512 additionally require
-//!   the OS to have enabled the wider register state: `CPUID.1:ECX.OSXSAVE`
-//!   and the matching `XCR0` bits (YMM for AVX2, VAES and VPCLMULQDQ;
-//!   opmask/ZMM for AVX-512),
+//! - **x86 and x86_64**: `CPUID` (leaves 1 and 7) read through `core::arch`,
+//!   cached in an atomic after the first query. AVX/AVX2/AVX-512 additionally
+//!   require the OS to have enabled the wider register state:
+//!   `CPUID.1:ECX.OSXSAVE` and the matching `XCR0` bits (YMM for AVX2, VAES
+//!   and VPCLMULQDQ; opmask/ZMM for AVX-512),
 //!   read with `XGETBV`. The SSE-class extensions (SHA-NI, AES-NI, PCLMULQDQ,
 //!   SSSE3, SSE4.1) use only the XMM registers. A target whose ABI does not
 //!   itself use SSE (`target_feature = "sse2"` off, e.g. a soft-float kernel
@@ -45,7 +45,7 @@
 // depends on the feature set and target.
 #![allow(dead_code)]
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86 {
     use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -90,13 +90,20 @@ mod x86 {
     #[target_feature(enable = "xsave")]
     #[allow(unsafe_code)]
     unsafe fn xcr0() -> u64 {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::_xgetbv;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::_xgetbv;
         // SAFETY: the caller has checked `OSXSAVE`.
-        unsafe { core::arch::x86_64::_xgetbv(0) }
+        unsafe { _xgetbv(0) }
     }
 
     #[cold]
     #[allow(unsafe_code, unused_unsafe)]
     fn detect() -> u32 {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::{__cpuid, __cpuid_count};
+        #[cfg(target_arch = "x86_64")]
         use core::arch::x86_64::{__cpuid, __cpuid_count};
 
         // No SSE in the target ABI: report nothing (see the module docs).
@@ -106,8 +113,9 @@ mod x86 {
         if !cfg!(target_feature = "sse2") || cfg!(target_env = "sgx") {
             return 0;
         }
-        // SAFETY: `CPUID` exists on every x86_64 CPU (newer toolchains make
-        // these intrinsics safe, hence `unused_unsafe`).
+        // SAFETY: `CPUID` exists on every x86_64 CPU and on every x86 CPU
+        // with SSE2, checked above (newer toolchains make these intrinsics
+        // safe, hence `unused_unsafe`).
         let l0 = unsafe { __cpuid(0) };
         let max_leaf = l0.eax;
         // "GenuineIntel" in EBX, EDX, ECX.
@@ -201,7 +209,7 @@ mod x86 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86_api {
     use super::x86::*;
 
@@ -290,7 +298,7 @@ mod x86_api {
         has(VPCLMULQDQ)
     }
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(unused_imports)]
 pub(crate) use x86_api::*;
 
@@ -334,7 +342,11 @@ pub(crate) fn sha3() -> bool {
     arm_has!("sha3")
 }
 
-#[cfg(all(test, feature = "std", target_arch = "x86_64"))]
+#[cfg(all(
+    test,
+    feature = "std",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 mod tests {
     /// The `core`-only detection must agree with the standard library's.
     #[test]
