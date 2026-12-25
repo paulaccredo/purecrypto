@@ -53,12 +53,13 @@ fn clmul_soft(a: u64, b: u64) -> (u64, u64) {
 #[cfg(target_arch = "x86_64")]
 mod hw {
     #![allow(unsafe_code)]
+    use crate::cpu::PolyMul;
 
-    /// Whether PCLMULQDQ may be used (honouring the constant-time harness's
-    /// `force_portable` switch, so the software path is exercised too).
+    /// The hardware multiplier, unless the constant-time harness forces the
+    /// software path.
     #[inline]
-    pub(super) fn available() -> bool {
-        crate::cpu::pclmulqdq() && crate::cpu::sse2() && !crate::ct::force_portable()
+    pub(super) fn detect() -> Option<PolyMul> {
+        PolyMul::detect().filter(|_| !crate::ct::force_portable())
     }
 
     #[target_feature(enable = "pclmulqdq,sse2")]
@@ -70,11 +71,10 @@ mod hw {
         (lo, hi)
     }
 
-    /// PCLMULQDQ product; requires [`available`].
+    /// The hardware product.
     #[inline]
-    pub(super) fn clmul(a: u64, b: u64) -> (u64, u64) {
-        // SAFETY: only reached when `available()` returned true, i.e. the CPU
-        // supports PCLMULQDQ and SSE2.
+    pub(super) fn clmul(_cpu: PolyMul, a: u64, b: u64) -> (u64, u64) {
+        // SAFETY: the token proves the features.
         unsafe { clmul_pclmul(a, b) }
     }
 }
@@ -82,11 +82,13 @@ mod hw {
 #[cfg(all(target_arch = "aarch64", feature = "std"))]
 mod hw {
     #![allow(unsafe_code)]
+    use crate::cpu::PolyMul;
 
-    /// Whether PMULL may be used.
+    /// The hardware multiplier, unless the constant-time harness forces the
+    /// software path.
     #[inline]
-    pub(super) fn available() -> bool {
-        crate::cpu::aes() && crate::cpu::neon() && !crate::ct::force_portable()
+    pub(super) fn detect() -> Option<PolyMul> {
+        PolyMul::detect().filter(|_| !crate::ct::force_portable())
     }
 
     #[target_feature(enable = "aes,neon")]
@@ -95,11 +97,10 @@ mod hw {
         (p as u64, (p >> 64) as u64)
     }
 
-    /// PMULL product; requires [`available`].
+    /// The hardware product.
     #[inline]
-    pub(super) fn clmul(a: u64, b: u64) -> (u64, u64) {
-        // SAFETY: only reached when `available()` returned true, i.e. the CPU
-        // supports the PMULL instruction (FEAT_PMULL, reported under "aes").
+    pub(super) fn clmul(_cpu: PolyMul, a: u64, b: u64) -> (u64, u64) {
+        // SAFETY: the token proves the features.
         unsafe { clmul_pmull(a, b) }
     }
 }
@@ -110,15 +111,15 @@ mod hw {
 pub(crate) enum Clmul {
     Soft,
     #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "std")))]
-    Hw,
+    Hw(crate::cpu::PolyMul),
 }
 
 impl Clmul {
     /// The fastest constant-time multiplier available on this CPU.
     pub(crate) fn detect() -> Self {
         #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "std")))]
-        if hw::available() {
-            return Clmul::Hw;
+        if let Some(cpu) = hw::detect() {
+            return Clmul::Hw(cpu);
         }
         Clmul::Soft
     }
@@ -128,7 +129,7 @@ impl Clmul {
         match self {
             Clmul::Soft => clmul_soft(a, b),
             #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "std")))]
-            Clmul::Hw => hw::clmul(a, b),
+            Clmul::Hw(cpu) => hw::clmul(cpu, a, b),
         }
     }
 }

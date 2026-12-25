@@ -385,6 +385,24 @@ token! {
 }
 
 token! {
+    /// Carry-less multiply for polynomial arithmetic: `pclmulqdq,sse2`.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    PolyMul = pclmulqdq, sse2
+}
+
+token! {
+    /// FEAT_PMULL (reported under FEAT_AES) and NEON.
+    #[cfg(target_arch = "aarch64")]
+    PolyMul = aes, neon
+}
+
+token! {
+    /// `aes,sse2,ssse3`.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    AesSsse3 = aes, sse2, ssse3
+}
+
+token! {
     /// `avx512f,avx512vl,avx512ifma`.
     #[cfg(target_arch = "x86_64")]
     Avx512IfmaVl = avx512ifma, avx512vl

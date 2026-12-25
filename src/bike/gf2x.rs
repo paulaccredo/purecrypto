@@ -74,21 +74,25 @@ fn schoolbook_soft(out: &mut [u64], a: &[u64], b: &[u64]) {
 #[cfg(target_arch = "x86_64")]
 mod hw {
     #![allow(unsafe_code)]
+    use crate::cpu::PolyMul;
     use core::arch::x86_64::{__m128i, _mm_clmulepi64_si128, _mm_set_epi64x, _mm_storeu_si128};
 
-    /// Whether the PCLMULQDQ kernel may run (the constant-time harness can
-    /// force the portable one).
+    /// The PCLMULQDQ kernel, unless the constant-time harness forces the
+    /// portable one.
     #[inline]
-    pub(super) fn supported() -> bool {
-        crate::cpu::pclmulqdq() && !crate::ct::force_portable()
+    pub(super) fn detect() -> Option<PolyMul> {
+        PolyMul::detect().filter(|_| !crate::ct::force_portable())
+    }
+
+    #[inline]
+    pub(super) fn schoolbook(_cpu: PolyMul, out: &mut [u64], a: &[u64], b: &[u64]) {
+        // SAFETY: the token proves the features.
+        unsafe { schoolbook_clmul(out, a, b) }
     }
 
     /// Schoolbook product `out = a · b` with PCLMULQDQ.
-    ///
-    /// # Safety
-    /// The CPU must support PCLMULQDQ (see [`supported`]).
     #[target_feature(enable = "pclmulqdq,sse2")]
-    pub(super) unsafe fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64]) {
+    unsafe fn schoolbook_clmul(out: &mut [u64], a: &[u64], b: &[u64]) {
         out.fill(0);
         for (i, &x) in a.iter().enumerate() {
             let xv = _mm_set_epi64x(0, x as i64);
@@ -105,16 +109,18 @@ mod hw {
     }
 }
 
+/// The hardware multiplier of this target, if it has one.
+#[cfg(target_arch = "x86_64")]
+type Hw = Option<crate::cpu::PolyMul>;
+#[cfg(not(target_arch = "x86_64"))]
+type Hw = Option<core::convert::Infallible>;
+
 /// Schoolbook product, through the hardware kernel when `hw` is set.
 #[inline]
-fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], hw: bool) {
+fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], hw: Hw) {
     #[cfg(target_arch = "x86_64")]
-    if hw {
-        // SAFETY: `hw` is only set after `hw::supported()` returned true.
-        #[allow(unsafe_code)]
-        unsafe {
-            hw::schoolbook(out, a, b)
-        };
+    if let Some(cpu) = hw {
+        hw::schoolbook(cpu, out, a, b);
         return;
     }
     let _ = hw;
@@ -123,7 +129,7 @@ fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], hw: bool) {
 
 /// Karatsuba product `out = a · b` of two `n`-word operands
 /// (`out.len() == 2n`), using `scratch` (at least `8n` words).
-fn karatsuba(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64], hw: bool) {
+fn karatsuba(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64], hw: Hw) {
     let n = a.len();
     debug_assert_eq!(b.len(), n);
     debug_assert_eq!(out.len(), 2 * n);
@@ -166,9 +172,9 @@ fn karatsuba(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64], hw: boo
 pub(crate) fn mul(p: &Params, a: &Poly, b: &Poly) -> Poly {
     let qw = p.qw;
     #[cfg(target_arch = "x86_64")]
-    let hw = hw::supported();
+    let hw = hw::detect();
     #[cfg(not(target_arch = "x86_64"))]
-    let hw = false;
+    let hw = None;
 
     let mut prod = [0u64; 2 * MAX_QW];
     let mut scratch = [0u64; KARATSUBA_SCRATCH];
@@ -365,19 +371,19 @@ mod tests {
             &a[..p.qw],
             &b[..p.qw],
             &mut scratch,
-            false,
+            None,
         );
         schoolbook_soft(&mut y[..2 * p.qw], &a[..p.qw], &b[..p.qw]);
         assert_eq!(x, y);
         #[cfg(target_arch = "x86_64")]
-        if hw::supported() {
+        if let Some(cpu) = hw::detect() {
             let mut z = [0u64; 2 * MAX_QW];
             karatsuba(
                 &mut z[..2 * p.qw],
                 &a[..p.qw],
                 &b[..p.qw],
                 &mut scratch,
-                true,
+                Some(cpu),
             );
             assert_eq!(x, z);
         }

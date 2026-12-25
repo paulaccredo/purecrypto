@@ -57,16 +57,17 @@ fn clmul64(a: u64, b: u64) -> (u64, u64) {
 }
 
 /// A base-case multiplier for the Karatsuba recursion.
-trait BaseMul {
+trait BaseMul: Copy {
     /// `r[..2n] = a[..n] · b[..n]` by schoolbook.
-    fn schoolbook(r: &mut [u64], a: &[u64], b: &[u64]);
+    fn schoolbook(self, r: &mut [u64], a: &[u64], b: &[u64]);
 }
 
 /// The portable base case ([`clmul64`]).
+#[derive(Clone, Copy)]
 struct Soft;
 
 impl BaseMul for Soft {
-    fn schoolbook(r: &mut [u64], a: &[u64], b: &[u64]) {
+    fn schoolbook(self, r: &mut [u64], a: &[u64], b: &[u64]) {
         let n = a.len();
         r[..2 * n].fill(0);
         for (i, &ai) in a.iter().enumerate() {
@@ -86,22 +87,16 @@ impl BaseMul for Soft {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod hw {
     #![allow(unsafe_code)]
+    use crate::cpu::PolyMul;
 
-    /// Whether the instructions are available.
+    /// The hardware base case, unless the constant-time harness forces the
+    /// software one.
     #[inline]
-    pub(super) fn supported() -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            !crate::ct::force_portable() && crate::cpu::pclmulqdq() && crate::cpu::sse2()
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            !crate::ct::force_portable() && crate::cpu::aes() && crate::cpu::neon()
-        }
+    pub(super) fn detect() -> Option<PolyMul> {
+        PolyMul::detect().filter(|_| !crate::ct::force_portable())
     }
 
-    /// Schoolbook product `r[..2n] = a · b`. The caller has checked
-    /// [`supported`].
+    /// Schoolbook product `r[..2n] = a · b`.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "pclmulqdq,sse2")]
     unsafe fn schoolbook(r: &mut [u64], a: &[u64], b: &[u64]) {
@@ -118,8 +113,7 @@ mod hw {
         }
     }
 
-    /// Schoolbook product `r[..2n] = a · b`. The caller has checked
-    /// [`supported`].
+    /// Schoolbook product `r[..2n] = a · b`.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "aes,neon")]
     unsafe fn schoolbook(r: &mut [u64], a: &[u64], b: &[u64]) {
@@ -135,14 +129,10 @@ mod hw {
         }
     }
 
-    /// The hardware base case.
-    pub(super) struct Hw;
-
-    impl super::BaseMul for Hw {
+    impl super::BaseMul for PolyMul {
         #[inline]
-        fn schoolbook(r: &mut [u64], a: &[u64], b: &[u64]) {
-            // SAFETY: `Hw` is only selected after `supported()` returned
-            // true, which established the target features.
+        fn schoolbook(self, r: &mut [u64], a: &[u64], b: &[u64]) {
+            // SAFETY: `self` proves the features.
             unsafe { schoolbook(r, a, b) }
         }
     }
@@ -150,10 +140,10 @@ mod hw {
 
 /// `r[..2n] = a[..n] · b[..n]` by Karatsuba, `n = a.len() = b.len()`, with
 /// `scratch` for the middle product and the recursion.
-fn karatsuba<B: BaseMul>(r: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
+fn karatsuba<B: BaseMul>(base: B, r: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
     let n = a.len();
     if n <= KARATSUBA_THRESHOLD {
-        B::schoolbook(r, a, b);
+        base.schoolbook(r, a, b);
         return;
     }
     let m = n / 2; // low half length n0 = m
@@ -165,8 +155,8 @@ fn karatsuba<B: BaseMul>(r: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64
     // [2m, 2n)).
     {
         let (r_lo, r_hi) = r[..2 * n].split_at_mut(2 * m);
-        karatsuba::<B>(r_lo, a0, b0, scratch);
-        karatsuba::<B>(r_hi, a1, b1, scratch);
+        karatsuba(base, r_lo, a0, b0, scratch);
+        karatsuba(base, r_hi, a1, b1, scratch);
     }
 
     // Middle product (a0 + a1)(b0 + b1) on n1 words.
@@ -179,7 +169,7 @@ fn karatsuba<B: BaseMul>(r: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64
         ta[i] = lo_a ^ a1[i];
         tb[i] = lo_b ^ b1[i];
     }
-    karatsuba::<B>(mid, ta, tb, child);
+    karatsuba(base, mid, ta, tb, child);
 
     // mid ^= z0 ^ z2, then r[m..] ^= mid.
     for i in 0..2 * n1 {
@@ -199,13 +189,25 @@ pub(crate) fn mul<P: Params>(o: &mut [u64], a: &[u64], b: &[u64]) {
     let mut unreduced = [0u64; 2 * MAX_W];
     let mut scratch = [0u64; SCRATCH_WORDS];
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if hw::supported() {
-        karatsuba::<hw::Hw>(&mut unreduced[..2 * w], &a[..w], &b[..w], &mut scratch);
+    if let Some(cpu) = hw::detect() {
+        karatsuba(cpu, &mut unreduced[..2 * w], &a[..w], &b[..w], &mut scratch);
     } else {
-        karatsuba::<Soft>(&mut unreduced[..2 * w], &a[..w], &b[..w], &mut scratch);
+        karatsuba(
+            Soft,
+            &mut unreduced[..2 * w],
+            &a[..w],
+            &b[..w],
+            &mut scratch,
+        );
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    karatsuba::<Soft>(&mut unreduced[..2 * w], &a[..w], &b[..w], &mut scratch);
+    karatsuba(
+        Soft,
+        &mut unreduced[..2 * w],
+        &a[..w],
+        &b[..w],
+        &mut scratch,
+    );
 
     let shift = P::N % 64;
     for i in 0..w {
@@ -271,15 +273,15 @@ mod tests {
             let mut r1 = [0u64; 554];
             let mut r2 = [0u64; 554];
             let mut scratch = [0u64; SCRATCH_WORDS];
-            Soft::schoolbook(&mut r1, &a[..n], &b[..n]);
-            karatsuba::<Soft>(&mut r2, &a[..n], &b[..n], &mut scratch);
+            Soft.schoolbook(&mut r1, &a[..n], &b[..n]);
+            karatsuba(Soft, &mut r2, &a[..n], &b[..n], &mut scratch);
             assert_eq!(&r1[..2 * n], &r2[..2 * n], "n = {n}");
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            if hw::supported() {
+            if let Some(cpu) = hw::detect() {
                 let mut r3 = [0u64; 554];
-                hw::Hw::schoolbook(&mut r3, &a[..n], &b[..n]);
+                cpu.schoolbook(&mut r3, &a[..n], &b[..n]);
                 assert_eq!(&r1[..2 * n], &r3[..2 * n], "hw schoolbook, n = {n}");
-                karatsuba::<hw::Hw>(&mut r3, &a[..n], &b[..n], &mut scratch);
+                karatsuba(cpu, &mut r3, &a[..n], &b[..n], &mut scratch);
                 assert_eq!(&r1[..2 * n], &r3[..2 * n], "hw karatsuba, n = {n}");
             }
         }

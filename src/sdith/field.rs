@@ -51,10 +51,11 @@ fn clmul_soft(a: u64, b: u64) -> (u64, u64) {
 #[cfg(target_arch = "x86_64")]
 mod hw {
     #![allow(unsafe_code)]
+    use crate::cpu::PolyMul;
 
     #[inline]
-    pub(super) fn available() -> bool {
-        crate::cpu::pclmulqdq() && crate::cpu::sse2() && !crate::ct::force_portable()
+    pub(super) fn detect() -> Option<PolyMul> {
+        PolyMul::detect().filter(|_| !crate::ct::force_portable())
     }
 
     /// `N×N`-limb carry-less product into `t` (`2N` limbs), PCLMULQDQ.
@@ -71,11 +72,15 @@ mod hw {
         }
     }
 
-    /// PCLMULQDQ wide product; requires [`available`].
+    /// The hardware wide product.
     #[inline]
-    pub(super) fn mul_wide<const N: usize>(a: &[u64; N], b: &[u64; N], t: &mut [u64; 8]) {
-        // SAFETY: only reached when `available()` returned true, i.e. the CPU
-        // supports PCLMULQDQ and SSE2.
+    pub(super) fn mul_wide<const N: usize>(
+        _cpu: PolyMul,
+        a: &[u64; N],
+        b: &[u64; N],
+        t: &mut [u64; 8],
+    ) {
+        // SAFETY: the token proves the features.
         unsafe { mul_wide_pclmul(a, b, t) }
     }
 }
@@ -83,10 +88,11 @@ mod hw {
 #[cfg(all(target_arch = "aarch64", feature = "std"))]
 mod hw {
     #![allow(unsafe_code)]
+    use crate::cpu::PolyMul;
 
     #[inline]
-    pub(super) fn available() -> bool {
-        crate::cpu::aes() && crate::cpu::neon() && !crate::ct::force_portable()
+    pub(super) fn detect() -> Option<PolyMul> {
+        PolyMul::detect().filter(|_| !crate::ct::force_portable())
     }
 
     #[target_feature(enable = "aes,neon")]
@@ -100,11 +106,15 @@ mod hw {
         }
     }
 
-    /// PMULL wide product; requires [`available`].
+    /// The hardware wide product.
     #[inline]
-    pub(super) fn mul_wide<const N: usize>(a: &[u64; N], b: &[u64; N], t: &mut [u64; 8]) {
-        // SAFETY: only reached when `available()` returned true, i.e. the CPU
-        // supports PMULL (FEAT_PMULL, reported under "aes").
+    pub(super) fn mul_wide<const N: usize>(
+        _cpu: PolyMul,
+        a: &[u64; N],
+        b: &[u64; N],
+        t: &mut [u64; 8],
+    ) {
+        // SAFETY: the token proves the features.
         unsafe { mul_wide_pmull(a, b, t) }
     }
 }
@@ -113,8 +123,8 @@ mod hw {
 #[inline]
 fn mul_wide<const N: usize>(a: &[u64; N], b: &[u64; N], t: &mut [u64; 8]) {
     #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "std")))]
-    if hw::available() {
-        hw::mul_wide(a, b, t);
+    if let Some(cpu) = hw::detect() {
+        hw::mul_wide(cpu, a, b, t);
         return;
     }
     for i in 0..N {

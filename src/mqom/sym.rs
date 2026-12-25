@@ -140,7 +140,7 @@ pub(crate) struct Rijndael256 {
     rk: [[u8; 32]; 15],
     rounds: AesRounds,
     /// The x86-64 AES-NI batch kernel is usable.
-    hw: bool,
+    hw: Option<x86::Token>,
 }
 
 /// `t[i] = s[PERM[i]]` makes the per-half AES `ShiftRows` (row offsets
@@ -223,14 +223,14 @@ impl Rijndael256 {
         Rijndael256 {
             rk,
             rounds: AesRounds::detect(),
-            hw: x86::available(),
+            hw: x86::detect(),
         }
     }
 
     /// Encrypts the 32-byte blocks of `blocks` in place.
     pub(crate) fn encrypt_blocks(&self, blocks: &mut [u8]) {
-        if self.hw {
-            x86::encrypt_blocks(&self.rk, blocks);
+        if let Some(cpu) = self.hw {
+            x86::encrypt_blocks(cpu, &self.rk, blocks);
             return;
         }
         let mut b = [0u8; 32];
@@ -312,13 +312,15 @@ mod x86 {
         m
     }
 
+    pub(super) type Token = crate::cpu::AesSsse3;
+
     #[inline]
-    pub(super) fn available() -> bool {
-        !crate::ct::force_portable() && crate::cpu::aes() && crate::cpu::ssse3()
+    pub(super) fn detect() -> Option<Token> {
+        Token::detect().filter(|_| !crate::ct::force_portable())
     }
 
-    pub(super) fn encrypt_blocks(rk: &[[u8; 32]; 15], blocks: &mut [u8]) {
-        // SAFETY: only called when `available()` confirmed AES-NI and SSSE3.
+    pub(super) fn encrypt_blocks(_cpu: Token, rk: &[[u8; 32]; 15], blocks: &mut [u8]) {
+        // SAFETY: the token proves the features.
         unsafe { encrypt_blocks_ni(rk, blocks) }
     }
 
@@ -375,11 +377,16 @@ mod x86 {
 
 #[cfg(not(target_arch = "x86_64"))]
 mod x86 {
+    /// No value of the token exists on this target: `detect` makes none.
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)] // Never constructed here.
+    pub(super) struct Token(());
+
     #[inline]
-    pub(super) fn available() -> bool {
-        false
+    pub(super) fn detect() -> Option<Token> {
+        None
     }
-    pub(super) fn encrypt_blocks(_rk: &[[u8; 32]; 15], _blocks: &mut [u8]) {
+    pub(super) fn encrypt_blocks(_cpu: Token, _rk: &[[u8; 32]; 15], _blocks: &mut [u8]) {
         unreachable!("no AES-NI kernel on this target")
     }
 }

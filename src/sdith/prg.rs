@@ -67,13 +67,19 @@ const Q: [u8; 32] = {
 /// A Rijndael-256 key: the raw key for the AES-NI path (which expands it
 /// on the fly, interleaved with the encryption), or the expanded round keys
 /// (15 × 32 bytes) for the portable path.
+/// The token of the hardware path. No value of it exists off x86-64.
+#[cfg(target_arch = "x86_64")]
+type Hw = crate::cpu::AesSsse3;
+#[cfg(not(target_arch = "x86_64"))]
+type Hw = core::convert::Infallible;
+
 #[derive(Clone)]
 pub(crate) struct R256 {
     key: [u8; 32],
     rk: [u8; 480],
-    /// Whether the AES-NI path is used (always false off x86-64).
+    /// The AES-NI path, if it is used (always `None` off x86-64).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    hw: bool,
+    hw: Option<Hw>,
 }
 
 impl Drop for R256 {
@@ -147,14 +153,13 @@ mod hw {
     use core::arch::x86_64::*;
 
     use super::MULTI;
+    use crate::cpu::AesSsse3;
 
-    /// Whether the AES-NI kernels may be used.
+    /// The AES-NI kernels, unless the constant-time harness forces the
+    /// portable ones.
     #[inline]
-    pub(super) fn available() -> bool {
-        crate::cpu::aes()
-            && crate::cpu::sse2()
-            && crate::cpu::ssse3()
-            && !crate::ct::force_portable()
+    pub(super) fn detect() -> Option<AesSsse3> {
+        AesSsse3::detect().filter(|_| !crate::ct::force_portable())
     }
 
     /// `RotWord(w3)` broadcast to all four words.
@@ -328,9 +333,9 @@ mod hw {
         }
     }
 
-    /// Rijndael-256 under one key; requires [`available`].
-    pub(super) fn r256_one(key: &[u8; 32], blocks: &mut [u8]) {
-        // SAFETY: only reached when `available()` returned true.
+    /// Rijndael-256 under one key.
+    pub(super) fn r256_one(_cpu: AesSsse3, key: &[u8; 32], blocks: &mut [u8]) {
+        // SAFETY: the token proves the features.
         unsafe { r256_one_inner(key, blocks) }
     }
 
@@ -422,13 +427,20 @@ mod hw {
         }
     }
 
-    /// See [`super::encrypt_multi`]; requires [`available`].
-    pub(super) fn multi(lb: usize, keys: &[u8], n: usize, buf: &mut [u8], nblk: usize) {
+    /// See [`super::encrypt_multi`].
+    pub(super) fn multi(
+        _cpu: AesSsse3,
+        lb: usize,
+        keys: &[u8],
+        n: usize,
+        buf: &mut [u8],
+        nblk: usize,
+    ) {
         // `multi_inner` reads the keys through raw pointers: these checks
         // keep this safe wrapper sound for any input.
         assert!(matches!(lb, 16 | 24 | 32) && n <= MULTI);
         assert!(keys.len() >= n * lb);
-        // SAFETY: only reached when `available()` returned true; `keys`
+        // SAFETY: the token proves the features; `keys`
         // holds `n ≤ MULTI` keys of a supported length (checked above).
         unsafe { multi_inner(lb, keys, n, buf, nblk) }
     }
@@ -441,8 +453,8 @@ mod hw {
 pub(crate) fn encrypt_multi(lb: usize, keys: &[u8], n: usize, buf: &mut [u8], nblk: usize) {
     assert!(n <= MULTI && keys.len() >= n * lb);
     #[cfg(target_arch = "x86_64")]
-    if hw::available() {
-        hw::multi(lb, keys, n, buf, nblk);
+    if let Some(cpu) = hw::detect() {
+        hw::multi(cpu, lb, keys, n, buf, nblk);
         return;
     }
     let bs = if lb == 16 { 16 } else { 32 };
@@ -478,11 +490,11 @@ impl R256 {
     /// Keys Rijndael-256 with a 32-byte key.
     pub(crate) fn new(key: &[u8; 32]) -> Self {
         #[cfg(target_arch = "x86_64")]
-        if hw::available() {
+        if let Some(cpu) = hw::detect() {
             return R256 {
                 key: *key,
                 rk: [0; 480],
-                hw: true,
+                hw: Some(cpu),
             };
         }
         let mut rk = [0u8; 480];
@@ -490,7 +502,7 @@ impl R256 {
         R256 {
             key: [0; 32],
             rk,
-            hw: false,
+            hw: None,
         }
     }
 
@@ -498,8 +510,8 @@ impl R256 {
     pub(crate) fn encrypt_blocks(&self, blocks: &mut [u8]) {
         debug_assert_eq!(blocks.len() % 32, 0);
         #[cfg(target_arch = "x86_64")]
-        if self.hw {
-            hw::r256_one(&self.key, blocks);
+        if let Some(cpu) = self.hw {
+            hw::r256_one(cpu, &self.key, blocks);
             return;
         }
         for blk in blocks.chunks_exact_mut(32) {
@@ -742,7 +754,7 @@ mod tests {
             let soft = R256 {
                 key: [0; 32],
                 rk,
-                hw: false,
+                hw: None,
             };
             let mut b2 = orig;
             soft.encrypt_blocks(&mut b2);
