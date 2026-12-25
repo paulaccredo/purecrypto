@@ -47,6 +47,7 @@
 
 use super::montgomery::{inv_mod_2_64, mont_final_sub};
 use super::uint::Limb;
+use crate::cpu::Avx512Ifma;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::x86_64::*;
@@ -64,25 +65,18 @@ const MAX_V: usize = 16;
 /// register file anyway.
 const MAX_PAIR_V: usize = 8;
 
-/// Whether the CPU (and OS) support the IFMA kernels: AVX-512F + AVX-512
-/// IFMA with the opmask / ZMM state saved, from the shared probe.
-#[inline]
-fn cpu_has_ifma() -> bool {
-    crate::cpu::avx512ifma()
-}
-
 /// Whether the IFMA kernels may run now: hardware support, and the
 /// portable-dispatch override (used by the constant-time harness) is off.
 #[inline]
 pub(crate) fn enabled() -> bool {
-    !crate::ct::force_portable() && cpu_has_ifma()
+    !crate::ct::force_portable() && detect().is_some()
 }
 
-/// Whether to build the IFMA parameters at all (hardware support only; the
-/// override is consulted at each call, see [`enabled`]).
+/// The CPU token for building IFMA parameters. The override is consulted at
+/// each call, see [`enabled`].
 #[inline]
-pub(crate) fn supported() -> bool {
-    cpu_has_ifma()
+pub(crate) fn detect() -> Option<Avx512Ifma> {
+    Avx512Ifma::detect()
 }
 
 /// One operand: `V` ZMM registers' worth of 52-bit digits, little-endian,
@@ -152,6 +146,8 @@ fn from_digits(dg: &[u64], out: &mut [Limb]) {
 /// prime), so wiped on drop.
 #[derive(Clone)]
 pub(crate) struct IfmaModulus {
+    /// Proof of AVX-512F and AVX-512 IFMA.
+    _cpu: Avx512Ifma,
     /// Digit count `d` (`R = 2^(52·d)`).
     d: usize,
     /// ZMM registers per operand, `⌈d/8⌉`.
@@ -181,6 +177,7 @@ impl IfmaModulus {
     /// for the kernels. `pow2_mod_n(e)` must return `2^e mod n` as limbs —
     /// the caller's portable reduction supplies `R² mod n`.
     pub(crate) fn new(
+        cpu: Avx512Ifma,
         n: &[Limb],
         bits: usize,
         pow2_mod_n: impl FnOnce(usize) -> Vec<Limb>,
@@ -202,6 +199,7 @@ impl IfmaModulus {
         to_digits(&rr_limbs, &mut rr[..d]);
         crate::zeroize::Zeroize::zeroize(&mut rr_limbs);
         Some(IfmaModulus {
+            _cpu: cpu,
             d,
             v,
             n: nd,
@@ -271,8 +269,8 @@ pub(crate) fn run<const K: usize>(
     assert!(enabled(), "ifma::run without IFMA support");
     let v = ms[0].v;
     debug_assert!(ms.iter().all(|m| m.d == ms[0].d));
-    // SAFETY: `enabled()` confirmed AVX-512F and AVX-512 IFMA (with OS ZMM
-    // state) at run time, which is every target feature the kernels use.
+    // SAFETY: each modulus holds the token of AVX-512F and AVX-512 IFMA (with
+    // OS ZMM state), which is every target feature the kernels use.
     unsafe {
         if K == 1 {
             dispatch!(v, ladder, K, (ms, jobs, outs), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)

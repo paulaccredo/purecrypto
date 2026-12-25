@@ -603,9 +603,9 @@ impl Field {
     ))]
     pub(crate) fn scalar_mult(&self, scalar: &[u8; 32], p: &Point) -> Point {
         #[cfg(target_arch = "x86_64")]
-        if super::ifma::supported() {
+        if let Some(cpu) = super::ifma::detect() {
             let mut digits = radix16_signed(scalar);
-            let out = super::ifma::scalar_mult(&digits, p);
+            let out = super::ifma::scalar_mult(cpu, &digits, p);
             digits.zeroize();
             return out;
         }
@@ -723,8 +723,8 @@ impl Field {
     pub(crate) fn mul_base(&self, scalar: &[u8; 32]) -> Point {
         let mut digits = radix16_signed(scalar);
         #[cfg(target_arch = "x86_64")]
-        if super::ifma::supported() {
-            let out = super::ifma::mul_base(&digits);
+        if let Some(cpu) = super::ifma::detect() {
+            let out = super::ifma::mul_base(cpu, &digits);
             digits.zeroize();
             return out;
         }
@@ -824,12 +824,12 @@ impl Field {
             return self.identity();
         };
         #[cfg(target_arch = "x86_64")]
-        if super::ifma::supported() {
+        if let Some(cpu) = super::ifma::detect() {
             #[cfg(feature = "ed25519-table")]
             let base = ();
             #[cfg(not(feature = "ed25519-table"))]
             let base = self.base();
-            return super::ifma::double_scalar_mult_vartime(&naf_a, p, &naf_b, top, &base);
+            return super::ifma::double_scalar_mult_vartime(cpu, &naf_a, p, &naf_b, top, &base);
         }
         self.double_scalar_mult_vartime_portable(&naf_a, p, &naf_b, top)
     }
@@ -1343,11 +1343,11 @@ mod tests {
     fn ifma_scalar_mult_matches_portable() {
         use crate::hash::Sha256;
         use crate::rng::{HmacDrbg, RngCore};
-        if !super::super::ifma::supported() {
+        let Some(cpu) = super::super::ifma::detect() else {
             #[cfg(feature = "std")]
             std::eprintln!("edwards25519: SKIPPED avx512-ifma ladder (not supported here)");
             return;
-        }
+        };
         #[cfg(feature = "std")]
         std::eprintln!("edwards25519: RUNNING avx512-ifma ladder vs portable");
         let f = Field::new();
@@ -1373,7 +1373,7 @@ mod tests {
         for p in &points {
             for s in &scalars {
                 let mut digits = radix16_signed(s);
-                let v = super::super::ifma::scalar_mult(&digits, p);
+                let v = super::super::ifma::scalar_mult(cpu, &digits, p);
                 digits.zeroize();
                 let w = f.scalar_mult_portable(s, p);
                 assert!(bool::from(f.point_ct_eq(&v, &w)), "ifma/portable mismatch");
@@ -1398,13 +1398,14 @@ mod tests {
                 #[cfg(feature = "ed25519-table")]
                 {
                     let mut digits = radix16_signed(s);
-                    let v = super::super::ifma::mul_base(&digits);
+                    let v = super::super::ifma::mul_base(cpu, &digits);
                     let w = Field::mul_base_portable(&digits);
                     digits.zeroize();
                     assert_eq!(f.encode(&v), f.encode(&w), "comb ifma/portable");
                 }
-                let v =
-                    super::super::ifma::double_scalar_mult_vartime(&naf_a, p, &naf_b, top, &base);
+                let v = super::super::ifma::double_scalar_mult_vartime(
+                    cpu, &naf_a, p, &naf_b, top, &base,
+                );
                 let w = f.double_scalar_mult_vartime_portable(&naf_a, p, &naf_b, top);
                 assert!(bool::from(f.point_ct_eq(&v, &w)), "vartime ifma/portable");
                 assert_eq!(f.encode(&v), f.encode(&w));

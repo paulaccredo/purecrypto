@@ -146,11 +146,11 @@ impl BoxedMontModulus {
         };
         m.r2 = m.compute_r2();
         #[cfg(target_arch = "x86_64")]
-        if ifma::supported() {
+        if let Some(cpu) = ifma::detect() {
             // The bit length is public (see `compute_r2`).
             let top = crate::ct::declassify_value(m.n[limbs - 1].leading_zeros()) as usize;
             let bits = 64 * limbs - top;
-            m.ifma = IfmaModulus::new(&m.n, bits, |e| {
+            m.ifma = IfmaModulus::new(cpu, &m.n, bits, |e| {
                 // 2^e mod n through the portable Horner reduction.
                 let mut x = vec![0 as Limb; e / 64 + 1];
                 x[e / 64] = 1 << (e % 64);

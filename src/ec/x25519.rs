@@ -65,8 +65,8 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     let x1 = Fe::from_bytes(&ub);
 
     #[cfg(target_arch = "x86_64")]
-    let (mut x2, mut z2) = if crate::ec::curve25519::ifma::supported() {
-        crate::ec::curve25519::ifma::ladder(&k, &x1)
+    let (mut x2, mut z2) = if let Some(cpu) = crate::ec::curve25519::ifma::detect() {
+        crate::ec::curve25519::ifma::ladder(cpu, &k, &x1)
     } else {
         ladder(&k, &x1)
     };
@@ -365,11 +365,11 @@ mod tests {
     fn ifma_ladder_matches_portable() {
         use crate::ec::curve25519::ifma;
         use crate::rng::RngCore;
-        if !ifma::supported() {
+        let Some(cpu) = ifma::detect() else {
             #[cfg(feature = "std")]
             std::eprintln!("x25519: SKIPPED avx512-ifma ladder (not supported here)");
             return;
-        }
+        };
         #[cfg(feature = "std")]
         std::eprintln!("x25519: RUNNING avx512-ifma ladder vs portable");
         let mut us = [[0u8; 32]; 48];
@@ -401,7 +401,7 @@ mod tests {
                 kc[31] &= 127;
                 kc[31] |= 64;
                 let (x2, z2) = ladder(&kc, &x1);
-                let (vx2, vz2) = ifma::ladder(&kc, &x1);
+                let (vx2, vz2) = ifma::ladder(cpu, &kc, &x1);
                 assert_eq!(x2.to_bytes(), vx2.to_bytes(), "x2 for u={u:02x?}");
                 assert_eq!(z2.to_bytes(), vz2.to_bytes(), "z2 for u={u:02x?}");
             }

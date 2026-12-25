@@ -41,6 +41,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::field::{Fe, mask_from_bit};
+use crate::cpu::Avx512IfmaVl;
 use core::arch::x86_64::*;
 
 /// Four field elements, limb `i` of every lane in `self.0[i]`.
@@ -53,18 +54,10 @@ const M51: i64 = (1i64 << 51) - 1;
 const TWO_P0: i64 = 0xfffffffffffda;
 const TWO_P: i64 = 0xffffffffffffe;
 
-/// Whether the IFMA ladder may run.
-pub(crate) fn supported() -> bool {
-    !crate::ct::force_portable() && cpu_has_ifma()
-}
-
-/// The CPU features the `target_feature` kernels below need — the safety
-/// precondition of the safe wrappers, debug-asserted in each. (Unlike
-/// [`supported`], this ignores the force-portable switch, which is a policy
-/// choice and not a soundness requirement.)
-#[inline]
-fn cpu_has_ifma() -> bool {
-    crate::cpu::avx512ifma() && crate::cpu::avx512vl()
+/// The CPU token of the kernels below, unless the constant-time harness
+/// forces the portable code. The safe entry points take it.
+pub(crate) fn detect() -> Option<Avx512IfmaVl> {
+    Avx512IfmaVl::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// `x·19` lane-wise (`x + 2x + 16x`); inputs `< 2^59`.
@@ -215,9 +208,8 @@ unsafe fn splat_lanes(v: [&Fe; 4]) -> F4 {
 /// The Montgomery ladder over bits 254..0 of the clamped scalar `k` from
 /// the u-coordinate `x1` (limbs `< 2^51`), returning `(x₂, z₂)` — the same
 /// projective result as the scalar ladder in `x25519`. The caller wipes `k`.
-pub(crate) fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
-    debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
-    // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
+pub(crate) fn ladder(_cpu: Avx512IfmaVl, k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
+    // SAFETY: `_cpu` proves AVX-512 IFMA and VL.
     unsafe { ladder_ifma(k, x1) }
 }
 
@@ -322,6 +314,7 @@ unsafe fn select(a: &F4, b: &F4, m: __m256i) -> F4 {
 /// `[Y − X, Y + X, 2Z, 2dT]` (the addend of [`ext_add`]), dalek-style.
 mod edwards {
     use super::*;
+    use crate::cpu::Avx512IfmaVl;
     use crate::ec::curve25519::point::Point;
 
     /// `[Y − X, Y + X, Z, T]` of an extended point, carried.
@@ -463,14 +456,14 @@ mod edwards {
     /// nonzero position. Branches and table indices follow the scalars:
     /// **public inputs only**.
     pub(crate) fn double_scalar_mult_vartime(
+        _cpu: Avx512IfmaVl,
         naf_a: &[i8; 264],
         p: &Point,
         naf_b: &[i8; 264],
         top: usize,
         base: &Base,
     ) -> Point {
-        debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
-        // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
+        // SAFETY: `_cpu` proves AVX-512 IFMA and VL.
         unsafe { double_scalar_mult_vartime_ifma(naf_a, p, naf_b, top, base) }
     }
 
@@ -540,9 +533,8 @@ mod edwards {
     /// each) and a masked negation, with the carry digit selecting
     /// `[2^256]B` or the identity. `digits` are secret; the caller wipes them.
     #[cfg(feature = "ed25519-table")]
-    pub(crate) fn mul_base(digits: &[i8; 65]) -> Point {
-        debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
-        // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
+    pub(crate) fn mul_base(_cpu: Avx512IfmaVl, digits: &[i8; 65]) -> Point {
+        // SAFETY: `_cpu` proves AVX-512 IFMA and VL.
         unsafe { mul_base_ifma(digits) }
     }
 
@@ -594,9 +586,8 @@ mod edwards {
         feature = "ristretto255",
         not(feature = "ed25519-table")
     ))]
-    pub(crate) fn scalar_mult(digits: &[i8; 65], p: &Point) -> Point {
-        debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
-        // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
+    pub(crate) fn scalar_mult(_cpu: Avx512IfmaVl, digits: &[i8; 65], p: &Point) -> Point {
+        // SAFETY: `_cpu` proves AVX-512 IFMA and VL.
         unsafe { scalar_mult_ifma(digits, p) }
     }
 

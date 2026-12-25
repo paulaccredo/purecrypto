@@ -385,6 +385,12 @@ token! {
 }
 
 token! {
+    /// `avx512f,avx512vl,avx512ifma`.
+    #[cfg(target_arch = "x86_64")]
+    Avx512IfmaVl = avx512ifma, avx512vl
+}
+
+token! {
     /// AVX-512 Byte and Word: `avx512f,avx512bw`.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Avx512Bw = avx512bw
