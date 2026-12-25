@@ -29,11 +29,11 @@ enum AesBackend {
         target_arch = "x86_64",
         all(feature = "std", target_arch = "aarch64")
     ))]
-    Hardware,
+    Hardware(crate::cpu::Aes),
 }
 
-/// Probes for a hardware AES extension. Both detection macros cache their
-/// result internally, so this is cheap to call per `Aes*::new()`.
+/// Probes for a hardware AES extension. The probe caches its result, so this
+/// is cheap to call per `Aes*::new()`.
 #[inline]
 fn detect_backend() -> AesBackend {
     // The constant-time harness can force the portable path (the constant
@@ -41,77 +41,71 @@ fn detect_backend() -> AesBackend {
     if crate::ct::force_portable() {
         return AesBackend::Software;
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if crate::cpu::aes() {
-            return AesBackend::Hardware;
-        }
-    }
-    #[cfg(all(feature = "std", target_arch = "aarch64"))]
-    {
-        if crate::cpu::aes() {
-            return AesBackend::Hardware;
-        }
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(feature = "std", target_arch = "aarch64")
+    ))]
+    if let Some(cpu) = crate::cpu::Aes::detect() {
+        return AesBackend::Hardware(cpu);
     }
     AesBackend::Software
 }
 
 // The four dispatch helpers route a keyed operation to the active backend. The
-// `Hardware` arms are reached only after `detect_backend` confirmed the
-// extension, satisfying the `#[target_feature]` safety contract. The round
-// count is a const generic so each `Aes*` variant gets its own fully unrolled
-// hardware kernels (the software path takes it as a value).
+// round count is a const generic so each `Aes*` variant gets its own fully
+// unrolled hardware kernels (the software path takes it as a value).
 #[inline]
-#[allow(unsafe_code)]
 fn dispatch_encrypt_block<const NR: usize>(backend: AesBackend, rk: &[u8], block: &mut [u8; 16]) {
     match backend {
         AesBackend::Software => encrypt(rk, NR, block),
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        AesBackend::Hardware => unsafe { aesni::encrypt_block(rk, NR, block) },
-        #[cfg(all(feature = "std", target_arch = "aarch64"))]
-        AesBackend::Hardware => unsafe { aes_arm::encrypt_block::<NR>(rk, block) },
+        #[cfg(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            all(feature = "std", target_arch = "aarch64")
+        ))]
+        AesBackend::Hardware(cpu) => cpu.encrypt_block::<NR>(rk, block),
     }
 }
 
 #[inline]
-#[allow(unsafe_code)]
 fn dispatch_decrypt_block<const NR: usize>(backend: AesBackend, rk: &[u8], block: &mut [u8; 16]) {
     match backend {
         AesBackend::Software => decrypt(rk, NR, block),
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        AesBackend::Hardware => unsafe { aesni::decrypt_block(rk, NR, block) },
-        #[cfg(all(feature = "std", target_arch = "aarch64"))]
-        AesBackend::Hardware => unsafe { aes_arm::decrypt_block::<NR>(rk, block) },
+        #[cfg(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            all(feature = "std", target_arch = "aarch64")
+        ))]
+        AesBackend::Hardware(cpu) => cpu.decrypt_block::<NR>(rk, block),
     }
 }
 
 #[inline]
-#[allow(unsafe_code)]
 fn dispatch_encrypt_blocks<const NR: usize>(backend: AesBackend, rk: &[u8], blocks: &mut [u8]) {
     match backend {
         AesBackend::Software => crypt_blocks_soft::<false>(rk, NR, blocks),
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        AesBackend::Hardware => match wide_x86::tier() {
+        AesBackend::Hardware(cpu) => match wide_x86::tier() {
             Some(t) => wide_x86::ecb::<NR, false>(t, rk, blocks),
-            None => unsafe { aesni::encrypt_blocks(rk, NR, blocks) },
+            None => cpu.encrypt_blocks::<NR>(rk, blocks),
         },
         #[cfg(all(feature = "std", target_arch = "aarch64"))]
-        AesBackend::Hardware => unsafe { aes_arm::encrypt_blocks::<NR>(rk, blocks) },
+        AesBackend::Hardware(cpu) => cpu.encrypt_blocks::<NR>(rk, blocks),
     }
 }
 
 #[inline]
-#[allow(unsafe_code)]
 fn dispatch_decrypt_blocks<const NR: usize>(backend: AesBackend, rk: &[u8], blocks: &mut [u8]) {
     match backend {
         AesBackend::Software => crypt_blocks_soft::<true>(rk, NR, blocks),
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        AesBackend::Hardware => match wide_x86::tier() {
+        AesBackend::Hardware(cpu) => match wide_x86::tier() {
             Some(t) => wide_x86::ecb::<NR, true>(t, rk, blocks),
-            None => unsafe { aesni::decrypt_blocks(rk, NR, blocks) },
+            None => cpu.decrypt_blocks::<NR>(rk, blocks),
         },
         #[cfg(all(feature = "std", target_arch = "aarch64"))]
-        AesBackend::Hardware => unsafe { aes_arm::decrypt_blocks::<NR>(rk, blocks) },
+        AesBackend::Hardware(cpu) => cpu.decrypt_blocks::<NR>(rk, blocks),
     }
 }
 
@@ -212,14 +206,15 @@ fn inv_mix_columns(s: u128) -> u128 {
 /// backend's S-box (the AES instruction when present, else the bitsliced
 /// circuit with the spare lanes zero).
 #[inline]
-#[allow(unsafe_code)]
 fn sub_word(backend: AesBackend, w: [u8; 4]) -> [u8; 4] {
     match backend {
         AesBackend::Software => {}
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        AesBackend::Hardware => return unsafe { aesni::sub_word(w) },
-        #[cfg(all(feature = "std", target_arch = "aarch64"))]
-        AesBackend::Hardware => return unsafe { aes_arm::sub_word(w) },
+        #[cfg(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            all(feature = "std", target_arch = "aarch64")
+        ))]
+        AesBackend::Hardware(cpu) => return cpu.sub_word(w),
     }
     let mut s = [u32::from_le_bytes(w) as u128];
     sub_layer(&mut s, false);
@@ -403,14 +398,15 @@ impl AesRounds {
 
     /// One bare AES round (AESENC: `MixColumns(ShiftRows(SubBytes(state))) ⊕ rk`) on the cached backend.
     #[inline]
-    #[allow(unsafe_code)]
     pub(crate) fn round(self, state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
         match self.backend {
             AesBackend::Software => aes_round_soft(state, round_key),
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            AesBackend::Hardware => unsafe { aesni::aes_round(state, round_key) },
-            #[cfg(all(feature = "std", target_arch = "aarch64"))]
-            AesBackend::Hardware => unsafe { aes_arm::aes_round(state, round_key) },
+            #[cfg(any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                all(feature = "std", target_arch = "aarch64")
+            ))]
+            AesBackend::Hardware(cpu) => cpu.aes_round(state, round_key),
         }
     }
 
@@ -433,7 +429,6 @@ impl AesRounds {
         allow(unused_variables)
     )]
     #[inline]
-    #[allow(unsafe_code)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn aez_pass1(
         self,
@@ -445,20 +440,15 @@ impl AesRounds {
         buf: &mut [u8],
         x: &mut [u8; 16],
     ) -> bool {
-        debug_assert!(buf.len().is_multiple_of(32));
-        let n = buf.len() / 32;
         match self.backend {
             AesBackend::Software => false,
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            AesBackend::Hardware => {
-                // SAFETY: `buf` is a live exclusive slice of `32 * n` bytes.
-                unsafe { aesni::aez_pass1(keys, i1, j1, l, i2, n, buf.as_mut_ptr(), x) };
-                true
-            }
-            #[cfg(all(feature = "std", target_arch = "aarch64"))]
-            AesBackend::Hardware => {
-                // SAFETY: as above.
-                unsafe { aes_arm::aez_pass1(keys, i1, j1, l, i2, n, buf.as_mut_ptr(), x) };
+            #[cfg(any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                all(feature = "std", target_arch = "aarch64")
+            ))]
+            AesBackend::Hardware(cpu) => {
+                cpu.aez_pass1(keys, i1, j1, l, i2, buf, x);
                 true
             }
         }
@@ -478,7 +468,6 @@ impl AesRounds {
         allow(unused_variables)
     )]
     #[inline]
-    #[allow(unsafe_code)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn aez_pass2(
         self,
@@ -492,20 +481,15 @@ impl AesRounds {
         buf: &mut [u8],
         y: &mut [u8; 16],
     ) -> bool {
-        debug_assert!(buf.len().is_multiple_of(32));
-        let n = buf.len() / 32;
         match self.backend {
             AesBackend::Software => false,
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            AesBackend::Hardware => {
-                // SAFETY: `buf` is a live exclusive slice of `32 * n` bytes.
-                unsafe { aesni::aez_pass2(keys, i1, j1, j2, l, i2, s, n, buf.as_mut_ptr(), y) };
-                true
-            }
-            #[cfg(all(feature = "std", target_arch = "aarch64"))]
-            AesBackend::Hardware => {
-                // SAFETY: as above.
-                unsafe { aes_arm::aez_pass2(keys, i1, j1, j2, l, i2, s, n, buf.as_mut_ptr(), y) };
+            #[cfg(any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                all(feature = "std", target_arch = "aarch64")
+            ))]
+            AesBackend::Hardware(cpu) => {
+                cpu.aez_pass2(keys, i1, j1, j2, l, i2, s, buf, y);
                 true
             }
         }
@@ -517,9 +501,9 @@ impl AesRounds {
 /// (`decrypt == false`) or decrypts `buf` in place. Both require the length
 /// to be a multiple of `$blk` and return `true` when the hardware kernel
 /// ran; `false` leaves the state and buffer untouched for the caller's
-/// portable loop. `$kernel` is the backend function, generic over the mode.
+/// portable loop.
 macro_rules! aegis_bulk {
-    ($absorb:ident, $crypt:ident, $words:literal, $blk:literal, $kernel:ident) => {
+    ($absorb:ident, $crypt:ident, $words:literal, $blk:literal) => {
         impl AesRounds {
             // Without a hardware backend only the `Software => false` arm remains
             // and the arguments go unused.
@@ -532,30 +516,17 @@ macro_rules! aegis_bulk {
                 allow(unused_variables)
             )]
             #[inline]
-            #[allow(unsafe_code)]
             pub(crate) fn $absorb(self, s: &mut [[u8; 16]; $words], data: &[u8]) -> bool {
                 debug_assert!(data.len().is_multiple_of($blk));
                 match self.backend {
                     AesBackend::Software => false,
-                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                    AesBackend::Hardware => {
-                        // SAFETY: the absorb mode never writes through the
-                        // pointer, which is valid for `data.len()` bytes.
-                        unsafe {
-                            aesni::$kernel::<AEGIS_ABSORB>(s, data.as_ptr() as *mut u8, data.len())
-                        }
-                        true
-                    }
-                    #[cfg(all(feature = "std", target_arch = "aarch64"))]
-                    AesBackend::Hardware => {
-                        // SAFETY: as above.
-                        unsafe {
-                            aes_arm::$kernel::<AEGIS_ABSORB>(
-                                s,
-                                data.as_ptr() as *mut u8,
-                                data.len(),
-                            )
-                        }
+                    #[cfg(any(
+                        target_arch = "x86",
+                        target_arch = "x86_64",
+                        all(feature = "std", target_arch = "aarch64")
+                    ))]
+                    AesBackend::Hardware(cpu) => {
+                        cpu.$absorb(s, data);
                         true
                     }
                 }
@@ -572,7 +543,6 @@ macro_rules! aegis_bulk {
                 allow(unused_variables)
             )]
             #[inline]
-            #[allow(unsafe_code)]
             pub(crate) fn $crypt(
                 self,
                 s: &mut [[u8; 16]; $words],
@@ -582,28 +552,13 @@ macro_rules! aegis_bulk {
                 debug_assert!(buf.len().is_multiple_of($blk));
                 match self.backend {
                     AesBackend::Software => false,
-                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                    AesBackend::Hardware => {
-                        // SAFETY: `buf` is a live exclusive slice of `len` bytes.
-                        unsafe {
-                            if decrypt {
-                                aesni::$kernel::<AEGIS_DEC>(s, buf.as_mut_ptr(), buf.len())
-                            } else {
-                                aesni::$kernel::<AEGIS_ENC>(s, buf.as_mut_ptr(), buf.len())
-                            }
-                        }
-                        true
-                    }
-                    #[cfg(all(feature = "std", target_arch = "aarch64"))]
-                    AesBackend::Hardware => {
-                        // SAFETY: as above.
-                        unsafe {
-                            if decrypt {
-                                aes_arm::$kernel::<AEGIS_DEC>(s, buf.as_mut_ptr(), buf.len())
-                            } else {
-                                aes_arm::$kernel::<AEGIS_ENC>(s, buf.as_mut_ptr(), buf.len())
-                            }
-                        }
+                    #[cfg(any(
+                        target_arch = "x86",
+                        target_arch = "x86_64",
+                        all(feature = "std", target_arch = "aarch64")
+                    ))]
+                    AesBackend::Hardware(cpu) => {
+                        cpu.$crypt(s, buf, decrypt);
                         true
                     }
                 }
@@ -612,10 +567,10 @@ macro_rules! aegis_bulk {
     };
 }
 
-aegis_bulk!(aegis128l_absorb, aegis128l_crypt, 8, 32, aegis128l);
-aegis_bulk!(aegis256_absorb, aegis256_crypt, 6, 16, aegis256);
+aegis_bulk!(aegis128l_absorb, aegis128l_crypt, 8, 32);
+aegis_bulk!(aegis256_absorb, aegis256_crypt, 6, 16);
 #[cfg(feature = "legacy-ciphers")]
-aegis_bulk!(aegis128_absorb, aegis128_crypt, 5, 16, aegis128);
+aegis_bulk!(aegis128_absorb, aegis128_crypt, 5, 16);
 
 /// Defines an AES variant with a given key size, key-word count, round count,
 /// and round-key buffer length.
@@ -692,11 +647,11 @@ macro_rules! aes_variant {
             #[doc(hidden)]
             fn hw_aes_schedule(&self) -> Option<(&[u8], usize)> {
                 #[cfg(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    all(feature = "std", target_arch = "aarch64")
-))]
-                if matches!(self.backend, AesBackend::Hardware) {
+                    target_arch = "x86",
+                    target_arch = "x86_64",
+                    all(feature = "std", target_arch = "aarch64")
+                ))]
+                if matches!(self.backend, AesBackend::Hardware(_)) {
                     return Some((&self.rk[..], $nr));
                 }
                 None
@@ -707,7 +662,7 @@ macro_rules! aes_variant {
             #[doc(hidden)]
             fn ctr128_hook(&self, counter: &mut [u8; 16], blocks: &mut [u8]) -> bool {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                if let (AesBackend::Hardware, Some(t)) = (self.backend, wide_x86::tier()) {
+                if let (AesBackend::Hardware(_), Some(t)) = (self.backend, wide_x86::tier()) {
                     wide_x86::ctr::<$nr, { wide_x86::CTR128_BE }>(t, &self.rk, counter, blocks);
                     return true;
                 }
@@ -718,7 +673,7 @@ macro_rules! aes_variant {
             #[doc(hidden)]
             fn cbc_encrypt_hook(&self, chain: &mut [u8; 16], blocks: &mut [u8]) -> bool {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                if let (AesBackend::Hardware, Some(t)) = (self.backend, wide_x86::tier()) {
+                if let (AesBackend::Hardware(_), Some(t)) = (self.backend, wide_x86::tier()) {
                     wide_x86::cbc_encrypt::<$nr>(t, &self.rk, chain, blocks);
                     return true;
                 }
@@ -729,7 +684,7 @@ macro_rules! aes_variant {
             #[doc(hidden)]
             fn cbc_decrypt_hook(&self, chain: &mut [u8; 16], blocks: &mut [u8]) -> bool {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                if let (AesBackend::Hardware, Some(t)) = (self.backend, wide_x86::tier()) {
+                if let (AesBackend::Hardware(_), Some(t)) = (self.backend, wide_x86::tier()) {
                     wide_x86::cbc_decrypt::<$nr>(t, &self.rk, chain, blocks);
                     return true;
                 }

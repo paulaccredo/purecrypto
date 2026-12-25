@@ -302,6 +302,40 @@ mod x86_api {
 #[allow(unused_imports)]
 pub(crate) use x86_api::*;
 
+/// Defines a token: a zero-sized proof that the CPU has a set of features.
+/// Only `detect` makes one, so a safe function that takes a token may call the
+/// `#[target_feature]` kernels of that set.
+macro_rules! token {
+    ($(#[$attr:meta])* $name:ident = $($probe:ident),+) => {
+        $(#[$attr])*
+        // Not every feature set of the crate uses every token.
+        #[allow(dead_code)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) struct $name(());
+
+        $(#[$attr])*
+        #[allow(dead_code)]
+        impl $name {
+            #[inline]
+            pub(crate) fn detect() -> Option<Self> {
+                ($($probe())&&+).then_some(Self(()))
+            }
+        }
+    };
+}
+
+token! {
+    /// AES-NI: `aes,sse2`.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Aes = aes, sse2
+}
+
+token! {
+    /// FEAT_AES.
+    #[cfg(target_arch = "aarch64")]
+    Aes = aes
+}
+
 /// aarch64 feature probe: the OS's answer with `std`, the compile-time target
 /// features without it (see the module docs).
 #[cfg(all(target_arch = "aarch64", feature = "std"))]

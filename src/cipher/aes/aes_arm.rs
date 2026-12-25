@@ -138,7 +138,7 @@ pub(super) unsafe fn wipe(v: &mut [uint8x16_t]) {
 /// ⊕ rk`. `vaeseq_u8(x, 0)` gives `ShiftRows(SubBytes(x))` (AddRoundKey with a
 /// zero key is a no-op), `vaesmcq_u8` the MixColumns, then XOR the round key.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn aes_round(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
+unsafe fn aes_round(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
     unsafe {
         let s = vld1q_u8(state.as_ptr());
         let k = vld1q_u8(rk.as_ptr());
@@ -153,7 +153,7 @@ pub(super) unsafe fn aes_round(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
 /// ShiftRows only moves bytes between identical columns, so lane 0 of
 /// `AESE(dup(w), 0)` is exactly `SubBytes(w)`.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn sub_word(w: [u8; 4]) -> [u8; 4] {
+unsafe fn sub_word(w: [u8; 4]) -> [u8; 4] {
     unsafe {
         let v = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(w)));
         let s = vaeseq_u8(v, vdupq_n_u8(0));
@@ -164,7 +164,7 @@ pub(super) unsafe fn sub_word(w: [u8; 4]) -> [u8; 4] {
 /// Single forward block. The state stays in registers and the round keys are
 /// read from the schedule, so nothing secret touches this frame.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn encrypt_block<const NR: usize>(round_keys: &[u8], block: &mut [u8; 16]) {
+unsafe fn encrypt_block<const NR: usize>(round_keys: &[u8], block: &mut [u8; 16]) {
     unsafe {
         let mut b = [vld1q_u8(block.as_ptr())];
         enc_n::<NR, 1>(round_keys, &mut b);
@@ -174,7 +174,7 @@ pub(super) unsafe fn encrypt_block<const NR: usize>(round_keys: &[u8], block: &m
 
 /// Single inverse block.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn decrypt_block<const NR: usize>(round_keys: &[u8], block: &mut [u8; 16]) {
+unsafe fn decrypt_block<const NR: usize>(round_keys: &[u8], block: &mut [u8; 16]) {
     unsafe {
         let mut b = [vld1q_u8(block.as_ptr())];
         dec_n::<NR, 1>(round_keys, &mut b);
@@ -186,7 +186,7 @@ pub(super) unsafe fn decrypt_block<const NR: usize>(round_keys: &[u8], block: &m
 /// round-major, then a four-block group and single blocks for the remainder.
 /// `blocks.len()` must be a multiple of 16.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn encrypt_blocks<const NR: usize>(round_keys: &[u8], blocks: &mut [u8]) {
+unsafe fn encrypt_blocks<const NR: usize>(round_keys: &[u8], blocks: &mut [u8]) {
     unsafe {
         let mut wide = blocks.chunks_exact_mut(16 * 8);
         // Hoisted so the wipe below covers the last group's outputs (raw
@@ -218,7 +218,7 @@ pub(super) unsafe fn encrypt_blocks<const NR: usize>(round_keys: &[u8], blocks: 
 /// Inverse permutation over independent 16-byte blocks, eight at a time
 /// round-major. `blocks.len()` must be a multiple of 16.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn decrypt_blocks<const NR: usize>(round_keys: &[u8], blocks: &mut [u8]) {
+unsafe fn decrypt_blocks<const NR: usize>(round_keys: &[u8], blocks: &mut [u8]) {
     unsafe {
         let mut wide = blocks.chunks_exact_mut(16 * 8);
         let mut b = [vdupq_n_u8(0); 8];
@@ -247,7 +247,8 @@ pub(super) unsafe fn decrypt_blocks<const NR: usize>(round_keys: &[u8], blocks: 
 
 // --- Bare-round constructions (AEGIS, AEZ) ------------------------------------
 
-use super::{AEGIS_ABSORB, AEGIS_ENC};
+use super::{AEGIS_ABSORB, AEGIS_DEC, AEGIS_ENC};
+use crate::cpu::Aes;
 
 /// One AES round with AESENC semantics on registers:
 /// `MixColumns(ShiftRows(SubBytes(a))) ⊕ b`.
@@ -306,7 +307,7 @@ unsafe fn aegis_step<const MODE: u8>(p: *mut u8, z: uint8x16_t) -> uint8x16_t {
 /// in the two cipher modes. The eight AES rounds of one update are
 /// independent; the only chain is between successive updates.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn aegis128l<const MODE: u8>(s: &mut [[u8; 16]; 8], buf: *mut u8, len: usize) {
+unsafe fn aegis128l<const MODE: u8>(s: &mut [[u8; 16]; 8], buf: *mut u8, len: usize) {
     unsafe {
         let mut st = load_words(s);
         let mut off = 0;
@@ -338,7 +339,7 @@ pub(super) unsafe fn aegis128l<const MODE: u8>(s: &mut [[u8; 16]; 8], buf: *mut 
 /// AEGIS-256 bulk kernel: `StateUpdate256` over every 16-byte block of `buf`
 /// (`len` a multiple of 16); see [`aegis128l`] for the buffer contract.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn aegis256<const MODE: u8>(s: &mut [[u8; 16]; 6], buf: *mut u8, len: usize) {
+unsafe fn aegis256<const MODE: u8>(s: &mut [[u8; 16]; 6], buf: *mut u8, len: usize) {
     unsafe {
         let mut st = load_words(s);
         let mut off = 0;
@@ -367,7 +368,7 @@ pub(super) unsafe fn aegis256<const MODE: u8>(s: &mut [[u8; 16]; 6], buf: *mut u
 /// 16-byte block of `buf` (`len` a multiple of 16); see [`aegis128l`].
 #[cfg(feature = "legacy-ciphers")]
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn aegis128<const MODE: u8>(s: &mut [[u8; 16]; 5], buf: *mut u8, len: usize) {
+unsafe fn aegis128<const MODE: u8>(s: &mut [[u8; 16]; 5], buf: *mut u8, len: usize) {
     unsafe {
         let mut st = load_words(s);
         let mut off = 0;
@@ -577,7 +578,7 @@ unsafe fn aez_pass2_n<const N: usize>(
 #[inline(never)]
 #[target_feature(enable = "aes")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn aez_pass1(
+unsafe fn aez_pass1(
     keys: &[[u8; 16]; 4],
     i1: &[u8; 16],
     j1: &[u8; 16],
@@ -640,7 +641,7 @@ pub(super) unsafe fn aez_pass1(
 #[inline(never)]
 #[target_feature(enable = "aes")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn aez_pass2(
+unsafe fn aez_pass2(
     keys: &[[u8; 16]; 4],
     i1: &[u8; 16],
     j1: &[u8; 16],
@@ -694,5 +695,154 @@ pub(super) unsafe fn aez_pass2(
         vst1q_u8(y.as_mut_ptr(), yv);
         r.wipe();
         crate::zeroize::Zeroize::zeroize(&mut tw.ii);
+    }
+}
+
+/// Safe entry points. An [`Aes`] token proves the CPU features of the kernels.
+#[allow(unsafe_code)]
+impl Aes {
+    #[inline]
+    pub(super) fn aes_round(self, state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
+        // SAFETY: `self` proves the features.
+        unsafe { aes_round(state, rk) }
+    }
+
+    #[inline]
+    pub(super) fn sub_word(self, w: [u8; 4]) -> [u8; 4] {
+        // SAFETY: `self` proves the features.
+        unsafe { sub_word(w) }
+    }
+
+    #[inline]
+    pub(super) fn encrypt_block<const NR: usize>(self, round_keys: &[u8], block: &mut [u8; 16]) {
+        assert!(round_keys.len() >= 16 * (NR + 1), "short key schedule");
+        // SAFETY: `self` proves the features, and the schedule holds `NR + 1` keys.
+        unsafe { encrypt_block::<NR>(round_keys, block) }
+    }
+
+    #[inline]
+    pub(super) fn decrypt_block<const NR: usize>(self, round_keys: &[u8], block: &mut [u8; 16]) {
+        assert!(round_keys.len() >= 16 * (NR + 1), "short key schedule");
+        // SAFETY: `self` proves the features, and the schedule holds `NR + 1` keys.
+        unsafe { decrypt_block::<NR>(round_keys, block) }
+    }
+
+    #[inline]
+    pub(super) fn encrypt_blocks<const NR: usize>(self, round_keys: &[u8], blocks: &mut [u8]) {
+        assert!(round_keys.len() >= 16 * (NR + 1), "short key schedule");
+        // SAFETY: `self` proves the features, and the schedule holds `NR + 1` keys.
+        unsafe { encrypt_blocks::<NR>(round_keys, blocks) }
+    }
+
+    #[inline]
+    pub(super) fn decrypt_blocks<const NR: usize>(self, round_keys: &[u8], blocks: &mut [u8]) {
+        assert!(round_keys.len() >= 16 * (NR + 1), "short key schedule");
+        // SAFETY: `self` proves the features, and the schedule holds `NR + 1` keys.
+        unsafe { decrypt_blocks::<NR>(round_keys, blocks) }
+    }
+
+    #[inline]
+    pub(super) fn aegis128l_absorb(self, s: &mut [[u8; 16]; 8], data: &[u8]) {
+        debug_assert!(data.len().is_multiple_of(32));
+        // SAFETY: `self` proves the features. The absorb mode never writes
+        // through the pointer, which is valid for `data.len()` bytes.
+        unsafe { aegis128l::<AEGIS_ABSORB>(s, data.as_ptr().cast_mut(), data.len()) }
+    }
+
+    #[inline]
+    pub(super) fn aegis128l_crypt(self, s: &mut [[u8; 16]; 8], buf: &mut [u8], decrypt: bool) {
+        debug_assert!(buf.len().is_multiple_of(32));
+        // SAFETY: `self` proves the features, and `buf` is a live exclusive slice.
+        unsafe {
+            if decrypt {
+                aegis128l::<AEGIS_DEC>(s, buf.as_mut_ptr(), buf.len())
+            } else {
+                aegis128l::<AEGIS_ENC>(s, buf.as_mut_ptr(), buf.len())
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn aegis256_absorb(self, s: &mut [[u8; 16]; 6], data: &[u8]) {
+        debug_assert!(data.len().is_multiple_of(16));
+        // SAFETY: `self` proves the features. The absorb mode never writes
+        // through the pointer, which is valid for `data.len()` bytes.
+        unsafe { aegis256::<AEGIS_ABSORB>(s, data.as_ptr().cast_mut(), data.len()) }
+    }
+
+    #[inline]
+    pub(super) fn aegis256_crypt(self, s: &mut [[u8; 16]; 6], buf: &mut [u8], decrypt: bool) {
+        debug_assert!(buf.len().is_multiple_of(16));
+        // SAFETY: `self` proves the features, and `buf` is a live exclusive slice.
+        unsafe {
+            if decrypt {
+                aegis256::<AEGIS_DEC>(s, buf.as_mut_ptr(), buf.len())
+            } else {
+                aegis256::<AEGIS_ENC>(s, buf.as_mut_ptr(), buf.len())
+            }
+        }
+    }
+
+    #[cfg(feature = "legacy-ciphers")]
+    #[inline]
+    pub(super) fn aegis128_absorb(self, s: &mut [[u8; 16]; 5], data: &[u8]) {
+        debug_assert!(data.len().is_multiple_of(16));
+        // SAFETY: `self` proves the features. The absorb mode never writes
+        // through the pointer, which is valid for `data.len()` bytes.
+        unsafe { aegis128::<AEGIS_ABSORB>(s, data.as_ptr().cast_mut(), data.len()) }
+    }
+
+    #[cfg(feature = "legacy-ciphers")]
+    #[inline]
+    pub(super) fn aegis128_crypt(self, s: &mut [[u8; 16]; 5], buf: &mut [u8], decrypt: bool) {
+        debug_assert!(buf.len().is_multiple_of(16));
+        // SAFETY: `self` proves the features, and `buf` is a live exclusive slice.
+        unsafe {
+            if decrypt {
+                aegis128::<AEGIS_DEC>(s, buf.as_mut_ptr(), buf.len())
+            } else {
+                aegis128::<AEGIS_ENC>(s, buf.as_mut_ptr(), buf.len())
+            }
+        }
+    }
+
+    #[cfg(feature = "aez")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn aez_pass1(
+        self,
+        keys: &[[u8; 16]; 4],
+        i1: &[u8; 16],
+        j1: &[u8; 16],
+        l: &[[u8; 16]; 8],
+        i2: &[u8; 16],
+        buf: &mut [u8],
+        x: &mut [u8; 16],
+    ) {
+        debug_assert!(buf.len().is_multiple_of(32));
+        let pairs = buf.len() / 32;
+        // SAFETY: `self` proves the features, and `buf` holds `pairs` whole pairs.
+        unsafe { aez_pass1(keys, i1, j1, l, i2, pairs, buf.as_mut_ptr(), x) }
+    }
+
+    #[cfg(feature = "aez")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn aez_pass2(
+        self,
+        keys: &[[u8; 16]; 4],
+        i1: &[u8; 16],
+        j1: &[u8; 16],
+        j2: &[u8; 16],
+        l: &[[u8; 16]; 8],
+        i2: &[u8; 16],
+        s: &[u8; 16],
+        buf: &mut [u8],
+        y: &mut [u8; 16],
+    ) {
+        debug_assert!(buf.len().is_multiple_of(32));
+        let pairs = buf.len() / 32;
+        // SAFETY: `self` proves the features, and `buf` holds `pairs` whole pairs.
+        unsafe { aez_pass2(keys, i1, j1, j2, l, i2, s, pairs, buf.as_mut_ptr(), y) }
     }
 }
