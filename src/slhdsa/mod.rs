@@ -200,9 +200,17 @@ mod mb {
     /// An `L`-lane SHA-256 kernel: compresses `blocks[l]` into `states[l]` for
     /// every `l < lanes`. The SIMD kernels process all `L` lanes regardless
     /// (the idle lanes' results are simply never read).
-    pub(super) type Sha256Kernel<const L: usize> = fn(&mut [[u32; 8]; L], &[[u8; 64]; L], usize);
+    pub(super) trait Sha256Kernel<const L: usize>:
+        Fn(&mut [[u32; 8]; L], &[[u8; 64]; L], usize)
+    {
+    }
+    impl<const L: usize, F: Fn(&mut [[u32; 8]; L], &[[u8; 64]; L], usize)> Sha256Kernel<L> for F {}
     /// The SHA-512 counterpart of [`Sha256Kernel`].
-    pub(super) type Sha512Kernel<const L: usize> = fn(&mut [[u64; 8]; L], &[[u8; 128]; L], usize);
+    pub(super) trait Sha512Kernel<const L: usize>:
+        Fn(&mut [[u64; 8]; L], &[[u8; 128]; L], usize)
+    {
+    }
+    impl<const L: usize, F: Fn(&mut [[u64; 8]; L], &[[u8; 128]; L], usize)> Sha512Kernel<L> for F {}
 
     pub(super) fn lockstep256<const L: usize>(
         states: &mut [[u32; 8]; L],
@@ -222,33 +230,6 @@ mod mb {
         for (s, b) in states.iter_mut().zip(blocks).take(lanes) {
             crate::hash::sha512::compress512(s, b);
         }
-    }
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    pub(super) fn sha256_x8(
-        states: &mut [[u32; 8]; crate::hash::sha256_mb::LANES],
-        blocks: &[[u8; 64]; crate::hash::sha256_mb::LANES],
-        _lanes: usize,
-    ) {
-        crate::hash::sha256_mb::compress8(states, blocks);
-    }
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    pub(super) fn sha256_x16(
-        states: &mut [[u32; 8]; crate::hash::sha256_mb::LANES16],
-        blocks: &[[u8; 64]; crate::hash::sha256_mb::LANES16],
-        _lanes: usize,
-    ) {
-        crate::hash::sha256_mb::compress16(states, blocks);
-    }
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    pub(super) fn sha512_x4(
-        states: &mut [[u64; 8]; crate::hash::sha512_mb::LANES],
-        blocks: &[[u8; 128]; crate::hash::sha512_mb::LANES],
-        _lanes: usize,
-    ) {
-        crate::hash::sha512_mb::compress4(states, blocks);
     }
 
     /// Lane scheduler for WOTS+ chains of unequal length. Chain `c` (the
@@ -326,14 +307,18 @@ macro_rules! sha256_dispatch {
     ($f:ident::<$n:literal>($($a:expr),* $(,)?)) => {{
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
-            if crate::hash::sha256_mb::supported16() {
-                return $f::<$n, { crate::hash::sha256_mb::LANES16 }>($($a,)* super::mb::sha256_x16);
+            if let Some(cpu) = crate::hash::sha256_mb::detect16() {
+                return $f::<$n, { crate::hash::sha256_mb::LANES16 }>($($a,)* &move |s, b, _| {
+                    crate::hash::sha256_mb::compress16(cpu, s, b)
+                });
             }
-            if crate::hash::sha256_mb::supported() {
-                return $f::<$n, { crate::hash::sha256_mb::LANES }>($($a,)* super::mb::sha256_x8);
+            if let Some(cpu) = crate::hash::sha256_mb::detect() {
+                return $f::<$n, { crate::hash::sha256_mb::LANES }>($($a,)* &move |s, b, _| {
+                    crate::hash::sha256_mb::compress8(cpu, s, b)
+                });
             }
         }
-        $f::<$n, { super::mb::LOCKSTEP }>($($a,)* super::mb::lockstep256::<{ super::mb::LOCKSTEP }>)
+        $f::<$n, { super::mb::LOCKSTEP }>($($a,)* &super::mb::lockstep256::<{ super::mb::LOCKSTEP }>)
     }};
 }
 
@@ -346,18 +331,25 @@ macro_rules! sha2_pair_dispatch {
     ($f:ident::<$n:literal>($($a:expr),* $(,)?)) => {{
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
-            if crate::hash::sha256_mb::supported() && crate::hash::sha512_mb::supported() {
+            if let (Some(c256), Some(c512)) = (
+                crate::hash::sha256_mb::detect(),
+                crate::hash::sha512_mb::detect(),
+            ) {
                 return $f::<
                     $n,
                     { crate::hash::sha256_mb::LANES },
                     { crate::hash::sha512_mb::LANES },
-                >($($a,)* super::mb::sha256_x8, super::mb::sha512_x4);
+                >(
+                    $($a,)*
+                    &move |s, b, _| crate::hash::sha256_mb::compress8(c256, s, b),
+                    &move |s, b, _| crate::hash::sha512_mb::compress4(c512, s, b)
+                );
             }
         }
         $f::<$n, { super::mb::LOCKSTEP }, { super::mb::LOCKSTEP }>(
             $($a,)*
-            super::mb::lockstep256::<{ super::mb::LOCKSTEP }>,
-            super::mb::lockstep512::<{ super::mb::LOCKSTEP }>,
+            &super::mb::lockstep256::<{ super::mb::LOCKSTEP }>,
+            &super::mb::lockstep512::<{ super::mb::LOCKSTEP }>,
         )
     }};
 }
@@ -565,7 +557,7 @@ mod wots_mb {
         sk_seed: &[u8],
         base: &Adrs,
         out: &mut [u8],
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) {
         let mid = midstate256(pk_seed, N);
         let sk: &[u8; N] = (&sk_seed[..N]).try_into().unwrap();
@@ -619,7 +611,7 @@ mod wots_mb {
         tmp: &mut [u8],
         pos: &[u8],
         end: &[u8],
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) {
         let mid = midstate256(pk_seed, N);
         let mut blocks = [[0u8; 64]; L];
@@ -907,7 +899,7 @@ mod wots_mb_tests {
                         &mut got,
                         &pos[..len],
                         &end[..len],
-                        mb::lockstep256::<4>,
+                        &mb::lockstep256::<4>,
                     ),
                     24 => wots_mb::chains_n::<24, 4>(
                         p,
@@ -916,7 +908,7 @@ mod wots_mb_tests {
                         &mut got,
                         &pos[..len],
                         &end[..len],
-                        mb::lockstep256::<4>,
+                        &mb::lockstep256::<4>,
                     ),
                     _ => wots_mb::chains_n::<32, 4>(
                         p,
@@ -925,7 +917,7 @@ mod wots_mb_tests {
                         &mut got,
                         &pos[..len],
                         &end[..len],
-                        mb::lockstep256::<4>,
+                        &mb::lockstep256::<4>,
                     ),
                 }
                 assert_eq!(want, got, "set {set:?} salt {salt} (lockstep)");
@@ -1390,7 +1382,7 @@ mod fors_mb {
         mid256: &[u32; 8],
         leaf0: u32,
         addr: &mut Adrs,
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) -> [[u8; N]; 8] {
         let sk: &[u8; N] = (&sk_seed[..N]).try_into().unwrap();
         let mut sk_addr = *addr;
@@ -1443,7 +1435,7 @@ mod fors_mb {
         height: u32,
         nodes: &mut [[u8; N]; 8],
         pairs: usize,
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) {
         debug_assert!(pairs <= L);
         addr.set_tree_height(height);
@@ -1468,7 +1460,7 @@ mod fors_mb {
         height: u32,
         nodes: &mut [[u8; N]; 8],
         pairs: usize,
-        kernel: Sha512Kernel<L>,
+        kernel: &impl Sha512Kernel<L>,
     ) {
         debug_assert!(pairs <= L);
         addr.set_tree_height(height);
@@ -1510,8 +1502,8 @@ mod fors_mb {
         node_id: u32,
         addr: &mut Adrs,
         out: &mut [u8],
-        k256: Sha256Kernel<L256>,
-        k512: Sha512Kernel<L512>,
+        k256: &impl Sha256Kernel<L256>,
+        k512: &impl Sha512Kernel<L512>,
     ) {
         let mid256 = midstate256(pk_seed, N);
         let mut nodes = leaves8::<N, L256>(sk_seed, &mid256, node_id * 8, addr, k256);
@@ -1705,8 +1697,8 @@ mod fors_mb_tests {
                         node_id,
                         &mut b,
                         &mut got,
-                        mb::lockstep256::<4>,
-                        mb::lockstep512::<4>,
+                        &mb::lockstep256::<4>,
+                        &mb::lockstep512::<4>,
                     ),
                     24 => fors_mb::subtree_n::<24, 4, 4>(
                         p,
@@ -1715,8 +1707,8 @@ mod fors_mb_tests {
                         node_id,
                         &mut b,
                         &mut got,
-                        mb::lockstep256::<4>,
-                        mb::lockstep512::<4>,
+                        &mb::lockstep256::<4>,
+                        &mb::lockstep512::<4>,
                     ),
                     _ => fors_mb::subtree_n::<32, 4, 4>(
                         p,
@@ -1725,8 +1717,8 @@ mod fors_mb_tests {
                         node_id,
                         &mut b,
                         &mut got,
-                        mb::lockstep256::<4>,
-                        mb::lockstep512::<4>,
+                        &mb::lockstep256::<4>,
+                        &mb::lockstep512::<4>,
                     ),
                 }
                 assert_eq!(want[..n], got[..n], "set {set:?} node {node_id} lockstep");

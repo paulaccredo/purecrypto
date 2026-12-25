@@ -237,7 +237,11 @@ mod wots_mb {
 
     /// An `L`-lane SHA-256 kernel: compresses `blocks[l]` into `states[l]` for
     /// every `l < lanes` (the SIMD kernels process all `L` lanes regardless).
-    pub(super) type Sha256Kernel<const L: usize> = fn(&mut [[u32; 8]; L], &[[u8; 64]; L], usize);
+    pub(super) trait Sha256Kernel<const L: usize>:
+        Fn(&mut [[u32; 8]; L], &[[u8; 64]; L], usize)
+    {
+    }
+    impl<const L: usize, F: Fn(&mut [[u32; 8]; L], &[[u8; 64]; L], usize)> Sha256Kernel<L> for F {}
 
     pub(super) fn lockstep256<const L: usize>(
         states: &mut [[u32; 8]; L],
@@ -249,24 +253,6 @@ mod wots_mb {
         }
     }
 
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    fn sha256_x8(
-        states: &mut [[u32; 8]; crate::hash::sha256_mb::LANES],
-        blocks: &[[u8; 64]; crate::hash::sha256_mb::LANES],
-        _lanes: usize,
-    ) {
-        crate::hash::sha256_mb::compress8(states, blocks);
-    }
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    fn sha256_x16(
-        states: &mut [[u32; 8]; crate::hash::sha256_mb::LANES16],
-        blocks: &[[u8; 64]; crate::hash::sha256_mb::LANES16],
-        _lanes: usize,
-    ) {
-        crate::hash::sha256_mb::compress16(states, blocks);
-    }
-
     /// Expands to `$f::<L>($args…, kernel)` with the widest available
     /// SHA-256 kernel: 16 lanes on AVX-512, 8 on AVX2, else the lockstep
     /// kernel. Must be the tail expression of a function returning what `$f`
@@ -275,14 +261,18 @@ mod wots_mb {
         ($f:ident($($a:expr),* $(,)?)) => {{
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             {
-                if crate::hash::sha256_mb::supported16() {
-                    return $f::<{ crate::hash::sha256_mb::LANES16 }>($($a,)* sha256_x16);
+                if let Some(cpu) = crate::hash::sha256_mb::detect16() {
+                    return $f::<{ crate::hash::sha256_mb::LANES16 }>($($a,)* &move |s, b, _| {
+                        crate::hash::sha256_mb::compress16(cpu, s, b)
+                    });
                 }
-                if crate::hash::sha256_mb::supported() {
-                    return $f::<{ crate::hash::sha256_mb::LANES }>($($a,)* sha256_x8);
+                if let Some(cpu) = crate::hash::sha256_mb::detect() {
+                    return $f::<{ crate::hash::sha256_mb::LANES }>($($a,)* &move |s, b, _| {
+                        crate::hash::sha256_mb::compress8(cpu, s, b)
+                    });
                 }
             }
-            $f::<LOCKSTEP>($($a,)* lockstep256::<LOCKSTEP>)
+            $f::<LOCKSTEP>($($a,)* &lockstep256::<LOCKSTEP>)
         }};
     }
 
@@ -355,7 +345,7 @@ mod wots_mb {
         vals: &mut [u8],
         pos: &[u32],
         end: &[u32],
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) {
         let prf_mid = prf_midstate(pub_seed);
         let len = p.wots_len;
@@ -488,7 +478,7 @@ mod wots_mb {
         pub_seed: &[u8],
         addr: &mut Adrs,
         out: &mut [u8],
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) {
         // block0 = toByte(4, 32) ‖ SK_SEED → one midstate (SK_SEED is constant).
         let mut b0 = [0u8; 64];
@@ -606,7 +596,7 @@ mod wots_mb_tests {
                 &mut got,
                 &pos[..len],
                 &end[..len],
-                wots_mb::lockstep256::<4>,
+                &wots_mb::lockstep256::<4>,
             );
             assert_eq!(want, got, "salt {salt} lockstep");
         }
@@ -641,7 +631,7 @@ mod wots_mb_tests {
             &pub_seed,
             &mut a_lockstep,
             &mut out_lockstep,
-            wots_mb::lockstep256::<4>,
+            &wots_mb::lockstep256::<4>,
         );
         assert_eq!(out_scalar, out_lockstep);
         assert_eq!(a_scalar.to_bytes(), a_lockstep.to_bytes());

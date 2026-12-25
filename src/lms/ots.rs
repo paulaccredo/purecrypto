@@ -316,7 +316,11 @@ mod lmots_mb {
 
     /// An `L`-lane SHA-256 kernel: compresses `blocks[l]` into `states[l]` for
     /// every `l < lanes` (the SIMD kernels process all `L` lanes regardless).
-    pub(super) type Sha256Kernel<const L: usize> = fn(&mut [[u32; 8]; L], &[[u8; 64]; L], usize);
+    pub(super) trait Sha256Kernel<const L: usize>:
+        Fn(&mut [[u32; 8]; L], &[[u8; 64]; L], usize)
+    {
+    }
+    impl<const L: usize, F: Fn(&mut [[u32; 8]; L], &[[u8; 64]; L], usize)> Sha256Kernel<L> for F {}
 
     pub(super) fn lockstep256<const L: usize>(
         states: &mut [[u32; 8]; L],
@@ -328,24 +332,6 @@ mod lmots_mb {
         }
     }
 
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    fn sha256_x8(
-        states: &mut [[u32; 8]; crate::hash::sha256_mb::LANES],
-        blocks: &[[u8; 64]; crate::hash::sha256_mb::LANES],
-        _lanes: usize,
-    ) {
-        crate::hash::sha256_mb::compress8(states, blocks);
-    }
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    fn sha256_x16(
-        states: &mut [[u32; 8]; crate::hash::sha256_mb::LANES16],
-        blocks: &[[u8; 64]; crate::hash::sha256_mb::LANES16],
-        _lanes: usize,
-    ) {
-        crate::hash::sha256_mb::compress16(states, blocks);
-    }
-
     /// Expands to `$f::<L>($args…, kernel)` with the widest available
     /// SHA-256 kernel: 16 lanes on AVX-512, 8 on AVX2, else the lockstep
     /// kernel. Must be the tail expression of a function returning what `$f`
@@ -354,14 +340,18 @@ mod lmots_mb {
         ($f:ident($($a:expr),* $(,)?)) => {{
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             {
-                if crate::hash::sha256_mb::supported16() {
-                    return $f::<{ crate::hash::sha256_mb::LANES16 }>($($a,)* sha256_x16);
+                if let Some(cpu) = crate::hash::sha256_mb::detect16() {
+                    return $f::<{ crate::hash::sha256_mb::LANES16 }>($($a,)* &move |s, b, _| {
+                        crate::hash::sha256_mb::compress16(cpu, s, b)
+                    });
                 }
-                if crate::hash::sha256_mb::supported() {
-                    return $f::<{ crate::hash::sha256_mb::LANES }>($($a,)* sha256_x8);
+                if let Some(cpu) = crate::hash::sha256_mb::detect() {
+                    return $f::<{ crate::hash::sha256_mb::LANES }>($($a,)* &move |s, b, _| {
+                        crate::hash::sha256_mb::compress8(cpu, s, b)
+                    });
                 }
             }
-            $f::<LOCKSTEP>($($a,)* lockstep256::<LOCKSTEP>)
+            $f::<LOCKSTEP>($($a,)* &lockstep256::<LOCKSTEP>)
         }};
     }
 
@@ -397,7 +387,7 @@ mod lmots_mb {
         q: u32,
         p: usize,
         vals: &mut [u8],
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) {
         let mut blocks = [[0u8; 64]; L];
         let mut states = [H256; L];
@@ -438,7 +428,7 @@ mod lmots_mb {
         vals: &mut [u8],
         pos: &[u16],
         end: &[u16],
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) {
         let mut chain = [0u16; L];
         let mut at = [0u16; L];
@@ -508,7 +498,7 @@ mod lmots_mb {
         i_id: &[u8; 16],
         seed: &[u8; N],
         q: u32,
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) -> [u8; N] {
         let p = t.p();
         let max = [t.max_digit() as u16; MAX_P];
@@ -540,7 +530,7 @@ mod lmots_mb {
         q: u32,
         qc: &[u8; N + 2],
         ys: &mut [u8],
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) {
         let p = t.p();
         let end = digits(t, qc);
@@ -565,7 +555,7 @@ mod lmots_mb {
         q: u32,
         qc: &[u8; N + 2],
         ys: &[u8],
-        kernel: Sha256Kernel<L>,
+        kernel: &impl Sha256Kernel<L>,
     ) -> [u8; N] {
         let p = t.p();
         let pos = digits(t, qc);
@@ -626,7 +616,7 @@ mod lmots_mb_tests {
                     "pk {t:?} q={q}"
                 );
                 assert_eq!(
-                    lmots_mb::public_key_n::<4>(t, &i_id, &seed, q, lmots_mb::lockstep256::<4>),
+                    lmots_mb::public_key_n::<4>(t, &i_id, &seed, q, &lmots_mb::lockstep256::<4>),
                     want,
                     "pk lockstep {t:?} q={q}"
                 );
@@ -644,7 +634,7 @@ mod lmots_mb_tests {
                     q,
                     &qc,
                     &mut got_ys[..p * N],
-                    lmots_mb::lockstep256::<4>,
+                    &lmots_mb::lockstep256::<4>,
                 );
                 assert_eq!(
                     got_ys[..p * N],
@@ -666,7 +656,7 @@ mod lmots_mb_tests {
                         q,
                         &qc,
                         &want_ys[..p * N],
-                        lmots_mb::lockstep256::<4>
+                        &lmots_mb::lockstep256::<4>
                     ),
                     want,
                     "recover lockstep {t:?} q={q}"

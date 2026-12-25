@@ -18,7 +18,7 @@
 //! On aarch64 the FEAT_SHA512 instructions are serial per stream, but two
 //! independent streams pipeline in the SHA unit, so [`compress2`]
 //! interleaves two copies of the straight-line `sha_hw` kernel; callers pick
-//! the width from [`supported`] / [`supported2`].
+//! the width from [`detect`] / [`detect2`].
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
 // Each architecture has only its own kernel's callers; the other width's
@@ -35,29 +35,22 @@ pub(crate) const LANES2: usize = 2;
 /// Whether the two-stream aarch64 SHA-512 backend is available (FEAT_SHA512,
 /// reported under the `sha3` gate; `false` elsewhere).
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn supported2() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha3()
-}
-#[cfg(not(target_arch = "aarch64"))]
-#[allow(dead_code)]
-pub(crate) fn supported2() -> bool {
-    false
+pub(crate) fn detect2() -> Option<crate::cpu::Sha512> {
+    crate::cpu::Sha512::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Applies one SHA-512 block compression to each of the two `(state, block)`
 /// lanes, interleaved on the aarch64 SHA-512 instructions. Same contract as
 /// [`compress4`].
 ///
-/// Callers are expected to have checked [`supported2`]; this re-checks the
-/// (cached) CPU feature flag and panics rather than executing the kernel on
-/// a CPU without FEAT_SHA512, so it is safe to call unconditionally.
+/// `cpu` proves that the CPU has the instructions, so the call is safe.
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn compress2(states: &mut [[u64; 8]; LANES2], blocks: &[[u8; 128]; LANES2]) {
-    assert!(
-        supported2(),
-        "sha512_mb::compress2 called on a CPU without FEAT_SHA512; check supported2() first"
-    );
-    // SAFETY: `supported2()` just confirmed FEAT_SHA512 on this CPU, and the
+pub(crate) fn compress2(
+    _cpu: crate::cpu::Sha512,
+    states: &mut [[u64; 8]; LANES2],
+    blocks: &[[u8; 128]; LANES2],
+) {
+    // SAFETY: `_cpu` proves FEAT_SHA512 on this CPU, and the
     // kernel has no other preconditions (the array types fix the lengths).
     unsafe { arm::compress2(states, blocks) }
 }
@@ -187,23 +180,21 @@ mod arm {
 
 /// Whether the multi-buffer SHA-512 backend is available on this CPU.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::avx2()
+pub(crate) fn detect() -> Option<crate::cpu::Avx2> {
+    crate::cpu::Avx2::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Applies one SHA-512 block compression to each of the four `(state, block)`
 /// lanes in parallel: `states[l]` is folded with `blocks[l]` for every lane `l`.
 ///
-/// Callers are expected to have checked [`supported`]; this re-checks the
-/// (cached) CPU feature flag and panics rather than executing the kernel on
-/// a CPU without AVX2, so the function is safe to call unconditionally.
+/// `cpu` proves that the CPU has the instructions, so the call is safe.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn compress4(states: &mut [[u64; 8]; LANES], blocks: &[[u8; 128]; LANES]) {
-    assert!(
-        supported(),
-        "sha512_mb::compress4 called on a CPU without AVX2; check supported() first"
-    );
-    // SAFETY: `supported()` just confirmed AVX2 on this CPU, and the kernel
+pub(crate) fn compress4(
+    _cpu: crate::cpu::Avx2,
+    states: &mut [[u64; 8]; LANES],
+    blocks: &[[u8; 128]; LANES],
+) {
+    // SAFETY: `_cpu` proves AVX2 on this CPU, and the kernel
     // has no other preconditions (the array types fix the lengths).
     unsafe { avx2::compress4(states, blocks) }
 }
@@ -344,11 +335,15 @@ mod tests_arm {
     fn compress2_matches_scalar() {
         std::eprintln!(
             "sha512_mb compress2: {}",
-            if supported2() { "RUNNING" } else { "SKIPPED" }
+            if detect2().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            }
         );
-        if !supported2() {
+        let Some(cpu) = detect2() else {
             return;
-        }
+        };
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             s ^= s << 13;
@@ -374,7 +369,7 @@ mod tests_arm {
                 for lane in 0..LANES2 {
                     soft(&mut want[lane], &blocks[lane]);
                 }
-                compress2(&mut states, &blocks);
+                compress2(cpu, &mut states, &blocks);
             }
             assert_eq!(states, want);
         }
@@ -388,10 +383,10 @@ mod tests {
 
     #[test]
     fn compress4_matches_scalar() {
-        if !supported() {
+        let Some(cpu) = detect() else {
             std::eprintln!("sha512_mb compress4: SKIPPED (no AVX2 on this CPU)");
             return;
-        }
+        };
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             s ^= s << 13;
@@ -419,7 +414,7 @@ mod tests {
                 for lane in 0..LANES {
                     soft(&mut want[lane], &blocks[lane]);
                 }
-                compress4(&mut states, &blocks);
+                compress4(cpu, &mut states, &blocks);
             }
             assert_eq!(states, want);
         }

@@ -22,7 +22,7 @@
 //! unit pipelines two independent streams (one block each costs ~17 ns per
 //! block interleaved versus ~25 ns alone), so [`compress2`] interleaves two
 //! copies of the straight-line `sha2` kernel; callers pick the width from
-//! [`supported16`] / [`supported`] / [`supported2`].
+//! [`detect16`] / [`detect`] / [`detect2`].
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
 // Each architecture has only its own kernels' callers; the other width's
@@ -42,30 +42,22 @@ pub(crate) const LANES2: usize = 2;
 /// Whether the two-stream aarch64 SHA-256 backend is available (the `sha2`
 /// extension; `false` elsewhere).
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn supported2() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha2()
-}
-#[cfg(not(target_arch = "aarch64"))]
-#[allow(dead_code)]
-pub(crate) fn supported2() -> bool {
-    false
+pub(crate) fn detect2() -> Option<crate::cpu::Sha> {
+    crate::cpu::Sha::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Applies one SHA-256 block compression to each of the two `(state, block)`
 /// lanes, interleaved on the aarch64 SHA instructions. Same contract as
 /// [`compress8`].
 ///
-/// Callers are expected to have checked [`supported2`]; this re-checks the
-/// (cached) CPU feature flag and panics rather than executing the kernel on
-/// a CPU without the SHA-256 instructions, so it is safe to call
-/// unconditionally.
+/// `cpu` proves that the CPU has the instructions, so the call is safe.
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn compress2(states: &mut [[u32; 8]; LANES2], blocks: &[[u8; 64]; LANES2]) {
-    assert!(
-        supported2(),
-        "sha256_mb::compress2 called on a CPU without SHA-256 instructions; check supported2() first"
-    );
-    // SAFETY: `supported2()` just confirmed the `sha2` extension on this CPU,
+pub(crate) fn compress2(
+    _cpu: crate::cpu::Sha,
+    states: &mut [[u32; 8]; LANES2],
+    blocks: &[[u8; 64]; LANES2],
+) {
+    // SAFETY: `_cpu` proves the `sha2` extension on this CPU,
     // and the kernel has no other preconditions (the array types fix the
     // lengths).
     unsafe { arm::compress2(states, blocks) }
@@ -158,46 +150,42 @@ mod arm {
 /// Needs AVX-512BW as well as F: the big-endian word load uses `vpshufb` on a
 /// zmm register, which is a BW instruction.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn supported16() -> bool {
-    !crate::ct::force_portable() && crate::cpu::avx512f() && crate::cpu::avx512bw()
+pub(crate) fn detect16() -> Option<crate::cpu::Avx512Bw> {
+    crate::cpu::Avx512Bw::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Applies one SHA-256 block compression to each of the sixteen
 /// `(state, block)` lanes in parallel. Same contract as [`compress8`].
 ///
-/// Callers are expected to have checked [`supported16`]; this re-checks the
-/// (cached) CPU feature flags and panics rather than executing the kernel on
-/// a CPU without AVX-512F+BW, so the function is safe to call unconditionally.
+/// `cpu` proves that the CPU has the instructions, so the call is safe.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn compress16(states: &mut [[u32; 8]; LANES16], blocks: &[[u8; 64]; LANES16]) {
-    assert!(
-        supported16(),
-        "sha256_mb::compress16 called on a CPU without AVX-512F+BW; check supported16() first"
-    );
-    // SAFETY: `supported16()` just confirmed AVX-512F+BW on this CPU, and the
+pub(crate) fn compress16(
+    _cpu: crate::cpu::Avx512Bw,
+    states: &mut [[u32; 8]; LANES16],
+    blocks: &[[u8; 64]; LANES16],
+) {
+    // SAFETY: `_cpu` proves AVX-512F+BW on this CPU, and the
     // kernel has no other preconditions (the array types fix the lengths).
     unsafe { avx512::compress16(states, blocks) }
 }
 
 /// Whether the multi-buffer SHA-256 backend is available on this CPU.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::avx2()
+pub(crate) fn detect() -> Option<crate::cpu::Avx2> {
+    crate::cpu::Avx2::detect().filter(|_| !crate::ct::force_portable())
 }
 
 /// Applies one SHA-256 block compression to each of the eight `(state, block)`
 /// lanes in parallel: `states[l]` is folded with `blocks[l]` for every lane `l`.
 ///
-/// Callers are expected to have checked [`supported`]; this re-checks the
-/// (cached) CPU feature flag and panics rather than executing the kernel on
-/// a CPU without AVX2, so the function is safe to call unconditionally.
+/// `cpu` proves that the CPU has the instructions, so the call is safe.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn compress8(states: &mut [[u32; 8]; LANES], blocks: &[[u8; 64]; LANES]) {
-    assert!(
-        supported(),
-        "sha256_mb::compress8 called on a CPU without AVX2; check supported() first"
-    );
-    // SAFETY: `supported()` just confirmed AVX2 on this CPU, and the kernel
+pub(crate) fn compress8(
+    _cpu: crate::cpu::Avx2,
+    states: &mut [[u32; 8]; LANES],
+    blocks: &[[u8; 64]; LANES],
+) {
+    // SAFETY: `_cpu` proves AVX2 on this CPU, and the kernel
     // has no other preconditions (the array types fix the lengths).
     unsafe { avx2::compress8(states, blocks) }
 }
@@ -450,11 +438,15 @@ mod tests_arm {
     fn compress2_matches_scalar() {
         std::eprintln!(
             "sha256_mb compress2: {}",
-            if supported2() { "RUNNING" } else { "SKIPPED" }
+            if detect2().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            }
         );
-        if !supported2() {
+        let Some(cpu) = detect2() else {
             return;
-        }
+        };
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             s ^= s << 13;
@@ -480,7 +472,7 @@ mod tests_arm {
                 for lane in 0..LANES2 {
                     soft(&mut want[lane], &blocks[lane]);
                 }
-                compress2(&mut states, &blocks);
+                compress2(cpu, &mut states, &blocks);
             }
             assert_eq!(states, want);
         }
@@ -500,12 +492,20 @@ mod tests {
     fn compress8_matches_scalar() {
         std::eprintln!(
             "sha256_mb: avx2={} avx512={}",
-            if supported() { "RUNNING" } else { "SKIPPED" },
-            if supported16() { "RUNNING" } else { "SKIPPED" },
+            if detect().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            },
+            if detect16().is_some() {
+                "RUNNING"
+            } else {
+                "SKIPPED"
+            },
         );
-        if !supported() {
+        let Some(cpu) = detect() else {
             return;
-        }
+        };
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             s ^= s << 13;
@@ -529,17 +529,17 @@ mod tests {
             for lane in 0..LANES {
                 soft(&mut want[lane], &blocks[lane]);
             }
-            compress8(&mut states, &blocks);
+            compress8(cpu, &mut states, &blocks);
             assert_eq!(states, want);
         }
     }
 
     #[test]
     fn compress16_matches_scalar() {
-        if !supported16() {
+        let Some(cpu) = detect16() else {
             std::eprintln!("sha256_mb compress16: SKIPPED (no AVX-512F on this CPU)");
             return;
-        }
+        };
         let mut s = 0x2545_f491_4f6c_dd1du64;
         let mut next = || {
             s ^= s << 13;
@@ -562,7 +562,7 @@ mod tests {
             for lane in 0..LANES16 {
                 soft(&mut want[lane], &blocks[lane]);
             }
-            compress16(&mut states, &blocks);
+            compress16(cpu, &mut states, &blocks);
             assert_eq!(states, want);
         }
     }
