@@ -15,122 +15,82 @@
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
 
-/// Whether a hardware SHA-256 backend is available.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(super) fn sha256_supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha_ni()
-}
+use crate::cpu::Sha;
 #[cfg(target_arch = "aarch64")]
-pub(super) fn sha256_supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha2()
+use crate::cpu::Sha512;
+
+/// The SHA-1 and SHA-256 backend, if the CPU has one. Both x86 SHA-NI and the
+/// aarch64 `sha2` feature cover the two hashes.
+pub(super) fn sha() -> Option<Sha> {
+    Sha::detect().filter(|_| !crate::ct::force_portable())
 }
 
-/// SHA-256 compression of one 64-byte block, dispatched to the active backend.
-///
-/// # Safety
-/// The caller must have checked [`sha256_supported`]; this executes the SHA
-/// extension instructions unconditionally, and they fault with SIGILL on a CPU
-/// without them.
-pub(super) unsafe fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
-    // SAFETY: the caller's obligation is exactly this function's.
-    unsafe { compress256_blocks(h, block) }
-}
-
-/// SHA-256 compression of `data` (a whole number of 64-byte blocks), dispatched
-/// to the active backend. The backend loads the hash state into registers once
-/// and keeps it there across every block, so a single multi-block call avoids
-/// the per-block state spill/reload and dispatch overhead that repeated
-/// [`compress256`] calls incur — a measurable throughput win on bulk input.
-///
-/// # Safety
-/// The caller must have checked [`sha256_supported`] (see [`compress256`]).
-pub(super) unsafe fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
-    debug_assert!(data.len().is_multiple_of(64));
-    debug_assert!(sha256_supported(), "hardware SHA-256 backend not available");
-    if data.is_empty() {
-        return;
-    }
-    // SAFETY: only called after `sha256_supported()` confirmed the features.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    unsafe {
-        x86::compress256_blocks(h, data)
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        arm::compress256_blocks(h, data)
-    }
-}
-
-/// Whether a hardware SHA-512 backend is available (aarch64 `sha512` only; x86
-/// has no SHA-512 instruction, so this is defined only on aarch64 where the
-/// SHA-512 dispatch references it).
+/// The SHA-512 backend, if the CPU has one (aarch64 only).
 #[cfg(target_arch = "aarch64")]
-pub(super) fn sha512_supported() -> bool {
-    // The SHA512 instructions are reported under the FEAT_SHA512 / "sha3" gate.
-    !crate::ct::force_portable() && crate::cpu::sha3()
+pub(super) fn sha512() -> Option<Sha512> {
+    Sha512::detect().filter(|_| !crate::ct::force_portable())
 }
 
-/// SHA-512 compression of one 128-byte block (aarch64 hardware only; never
-/// called on x86, where [`sha512_supported`] is `false`).
-///
-/// # Safety
-/// The caller must have checked [`sha512_supported`]; FEAT_SHA512 instructions
-/// fault with SIGILL on a CPU without the extension.
-#[cfg(target_arch = "aarch64")]
-pub(super) unsafe fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
-    debug_assert!(sha512_supported(), "hardware SHA-512 backend not available");
-    // SAFETY: the caller guarantees FEAT_SHA512 is present.
-    unsafe { arm::compress512(h, block) }
-}
-
-/// Whether a hardware SHA-1 backend is available.
-///
-/// Both extensions bundle SHA-1 with SHA-256 — x86_64 SHA-NI defines the
-/// `sha1rnds4` family under the same `sha` CPUID bit as `sha256rnds2`, and Rust's
-/// aarch64 `sha2` feature covers FEAT_SHA1 as well as FEAT_SHA256 — so this is
-/// the same predicate as [`sha256_supported`], spelled out separately because the
-/// SHA-1 dispatch is a different call site.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(super) fn sha1_supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha_ni()
-}
-#[cfg(target_arch = "aarch64")]
-pub(super) fn sha1_supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha2()
-}
-
-/// SHA-1 compression of one 64-byte block, dispatched to the active backend.
-///
-/// # Safety
-/// The caller must have checked [`sha1_supported`]; this executes the SHA
-/// extension instructions unconditionally.
-pub(super) unsafe fn compress_sha1(h: &mut [u32; 5], block: &[u8; 64]) {
-    // SAFETY: the caller's obligation is exactly this function's.
-    unsafe { compress_sha1_blocks(h, block) }
-}
-
-/// SHA-1 compression of `data` (a whole number of 64-byte blocks), dispatched to
-/// the active backend. As with [`compress256_blocks`], the backend loads the hash
-/// state into registers once and keeps it there across every block, so a single
-/// multi-block call avoids the per-block state spill/reload and dispatch overhead
-/// of repeated [`compress_sha1`] calls.
-///
-/// # Safety
-/// The caller must have checked [`sha1_supported`] (see [`compress_sha1`]).
-pub(super) unsafe fn compress_sha1_blocks(h: &mut [u32; 5], data: &[u8]) {
-    debug_assert!(data.len().is_multiple_of(64));
-    debug_assert!(sha1_supported(), "hardware SHA-1 backend not available");
-    if data.is_empty() {
-        return;
+/// Safe entry points. A [`Sha`] token proves the CPU features of the kernels.
+/// Each backend loads the hash state into registers once and keeps it there
+/// across every block of `data`.
+impl Sha {
+    /// SHA-256 compression of one block.
+    #[inline]
+    pub(super) fn compress256(self, h: &mut [u32; 8], block: &[u8; 64]) {
+        self.compress256_blocks(h, block);
     }
-    // SAFETY: only called after `sha1_supported()` confirmed the features.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    unsafe {
-        x86::compress_sha1_blocks(h, data)
+
+    /// SHA-256 compression of `data`, a whole number of 64-byte blocks.
+    #[inline]
+    pub(super) fn compress256_blocks(self, h: &mut [u32; 8], data: &[u8]) {
+        debug_assert!(data.len().is_multiple_of(64));
+        if data.is_empty() {
+            return;
+        }
+        // SAFETY: `self` proves the features.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        unsafe {
+            x86::compress256_blocks(h, data)
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            arm::compress256_blocks(h, data)
+        }
     }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        arm::compress_sha1_blocks(h, data)
+
+    /// SHA-1 compression of one block.
+    #[inline]
+    pub(super) fn compress_sha1(self, h: &mut [u32; 5], block: &[u8; 64]) {
+        self.compress_sha1_blocks(h, block);
+    }
+
+    /// SHA-1 compression of `data`, a whole number of 64-byte blocks.
+    #[inline]
+    pub(super) fn compress_sha1_blocks(self, h: &mut [u32; 5], data: &[u8]) {
+        debug_assert!(data.len().is_multiple_of(64));
+        if data.is_empty() {
+            return;
+        }
+        // SAFETY: `self` proves the features.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        unsafe {
+            x86::compress_sha1_blocks(h, data)
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            arm::compress_sha1_blocks(h, data)
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Sha512 {
+    /// SHA-512 compression of one block.
+    #[inline]
+    pub(super) fn compress512(self, h: &mut [u64; 8], block: &[u8; 128]) {
+        // SAFETY: `self` proves the feature.
+        unsafe { arm::compress512(h, block) }
     }
 }
 

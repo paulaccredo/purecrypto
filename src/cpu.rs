@@ -348,6 +348,36 @@ token! {
     Ghash = aes, neon
 }
 
+token! {
+    /// `avx2,bmi1,bmi2`.
+    #[cfg(target_arch = "x86_64")]
+    Avx2Bmi = avx2, bmi1, bmi2
+}
+
+token! {
+    /// `avx2,avx512f,avx512vl,bmi1,bmi2`.
+    #[cfg(target_arch = "x86_64")]
+    Avx2BmiVl = avx2, avx512vl, bmi1, bmi2
+}
+
+token! {
+    /// SHA-NI: `sha,sse2,ssse3,sse4.1`.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Sha = sha_ni
+}
+
+token! {
+    /// FEAT_SHA1 and FEAT_SHA256.
+    #[cfg(target_arch = "aarch64")]
+    Sha = sha2
+}
+
+token! {
+    /// FEAT_SHA512.
+    #[cfg(target_arch = "aarch64")]
+    Sha512 = sha3
+}
+
 /// aarch64 feature probe: the OS's answer with `std`, the compile-time target
 /// features without it (see the module docs).
 #[cfg(all(target_arch = "aarch64", feature = "std"))]

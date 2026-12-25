@@ -25,23 +25,14 @@ pub(crate) const K1: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c
 /// aarch64) when the CPU supports them, falling back to the portable software
 /// path otherwise. Both produce identical state and are constant-time.
 #[inline]
-#[cfg_attr(
-    any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
-    ),
-    allow(unsafe_code)
-)]
 pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
     #[cfg(any(
         target_arch = "x86",
         target_arch = "x86_64",
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ))]
-    if super::sha_hw::sha1_supported() {
-        // SAFETY: guarded by the `sha1_supported()` feature check.
-        unsafe { super::sha_hw::compress_sha1(state, block) };
+    if let Some(cpu) = super::sha_hw::sha() {
+        cpu.compress_sha1(state, block);
         return;
     }
     compress_soft(state, block);
@@ -54,14 +45,6 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
 /// avoiding the per-block spill/reload of repeated [`compress`] calls — and
 /// otherwise loops the software compression.
 #[inline]
-#[cfg_attr(
-    any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
-    ),
-    allow(unsafe_code)
-)]
 fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
     debug_assert!(data.len().is_multiple_of(64));
     #[cfg(any(
@@ -69,9 +52,8 @@ fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
         target_arch = "x86_64",
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ))]
-    if super::sha_hw::sha1_supported() {
-        // SAFETY: guarded by the `sha1_supported()` feature check.
-        unsafe { super::sha_hw::compress_sha1_blocks(state, data) };
+    if let Some(cpu) = super::sha_hw::sha() {
+        cpu.compress_sha1_blocks(state, data);
         return;
     }
     for block in data.chunks_exact(64) {
@@ -236,17 +218,16 @@ mod tests {
         any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
-    #[allow(unsafe_code)] // calls the `unsafe` hardware backend directly
     fn sha1_hardware_matches_software() {
         // Say which path was taken: these tests self-skip on CPUs without the
         // extension, so under `--nocapture` a skip is otherwise indistinguishable
         // from a real run — and "the suite is green" would wrongly imply the
         // hardware kernel was exercised. Matters most for the aarch64 kernels,
         // which no x86 CI job can reach.
-        if !super::super::sha_hw::sha1_supported() {
+        let Some(cpu) = super::super::sha_hw::sha() else {
             std::eprintln!("hw-sha1: SKIPPED (no hardware SHA-1 on this CPU)");
             return;
-        }
+        };
         std::eprintln!("hw-sha1: RUNNING against hardware backend");
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
@@ -271,8 +252,7 @@ mod tests {
             let mut a = h_sw;
             let mut b = h_hw;
             compress_soft(&mut a, &block);
-            // SAFETY: the `sha1_supported()` check above returned early.
-            unsafe { super::super::sha_hw::compress_sha1(&mut b, &block) };
+            cpu.compress_sha1(&mut b, &block);
             assert_eq!(a, b, "HW/soft mismatch");
         }
         // Multi-block kernel: the register-resident `compress_sha1_blocks` over a
@@ -290,8 +270,7 @@ mod tests {
                 *b = (next() >> 24) as u8;
             }
             let mut h_hw = start;
-            // SAFETY: the `sha1_supported()` check above returned early.
-            unsafe { super::super::sha_hw::compress_sha1_blocks(&mut h_hw, &blocks) };
+            cpu.compress_sha1_blocks(&mut h_hw, &blocks);
             let mut h_sw = start;
             for chunk in blocks.chunks_exact(64) {
                 compress_soft(&mut h_sw, chunk.try_into().unwrap());

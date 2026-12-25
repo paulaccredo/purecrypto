@@ -414,19 +414,16 @@ pub(crate) fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
 pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
     debug_assert!(data.len().is_multiple_of(128));
     #[cfg(all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2")))]
-    if super::sha_hw::sha512_supported() {
+    if let Some(cpu) = super::sha_hw::sha512() {
         for block in data.chunks_exact(128) {
-            // SAFETY: guarded by the `sha512_supported()` feature check.
-            unsafe { super::sha_hw::compress512(h, block.try_into().unwrap()) };
+            cpu.compress512(h, block.try_into().unwrap());
         }
         return;
     }
     #[cfg(target_arch = "x86_64")]
     match x86_backend() {
-        // SAFETY: `x86_backend()` checked AVX2, AVX-512F/VL, BMI1 and BMI2.
-        X86Backend::Avx512 => return unsafe { x86::compress_blocks_avx512(h, data) },
-        // SAFETY: `x86_backend()` checked AVX2, BMI1 and BMI2.
-        X86Backend::Avx2 => return unsafe { x86::compress_blocks_avx2(h, data) },
+        X86Backend::Avx512(cpu) => return cpu.compress512_blocks(h, data),
+        X86Backend::Avx2(cpu) => return cpu.compress512_blocks(h, data),
         X86Backend::Portable => {}
     }
     compress512_soft_blocks(h, data);
@@ -436,8 +433,8 @@ pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum X86Backend {
-    Avx512,
-    Avx2,
+    Avx512(crate::cpu::Avx2BmiVl),
+    Avx2(crate::cpu::Avx2Bmi),
     Portable,
 }
 
@@ -446,13 +443,15 @@ enum X86Backend {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn x86_backend() -> X86Backend {
-    use crate::cpu;
-    if crate::ct::force_portable() || !(cpu::avx2() && cpu::bmi1() && cpu::bmi2()) {
+    use crate::cpu::{Avx2Bmi, Avx2BmiVl};
+    if crate::ct::force_portable() {
         X86Backend::Portable
-    } else if cpu::avx512vl() {
-        X86Backend::Avx512
+    } else if let Some(cpu) = Avx2BmiVl::detect() {
+        X86Backend::Avx512(cpu)
+    } else if let Some(cpu) = Avx2Bmi::detect() {
+        X86Backend::Avx2(cpu)
     } else {
-        X86Backend::Avx2
+        X86Backend::Portable
     }
 }
 
@@ -533,7 +532,25 @@ pub(crate) fn compress512_soft_blocks(state: &mut [u64; 8], data: &[u8]) {
 #[allow(unsafe_code)]
 mod x86 {
     use super::{K512, rotr};
+    use crate::cpu::{Avx2Bmi, Avx2BmiVl};
     use core::arch::x86_64::*;
+
+    /// Safe entry points. The token proves the CPU features of the kernel.
+    impl Avx2Bmi {
+        #[inline]
+        pub(super) fn compress512_blocks(self, h: &mut [u64; 8], data: &[u8]) {
+            // SAFETY: `self` proves the features.
+            unsafe { compress_blocks_avx2(h, data) }
+        }
+    }
+
+    impl Avx2BmiVl {
+        #[inline]
+        pub(super) fn compress512_blocks(self, h: &mut [u64; 8], data: &[u8]) {
+            // SAFETY: `self` proves the features.
+            unsafe { compress_blocks_avx512(h, data) }
+        }
+    }
 
     /// The `K + W` buffer: 40 vectors, 32-byte aligned.
     #[repr(C, align(32))]
@@ -1003,20 +1020,21 @@ mod tests {
     /// covers the paired and the odd-last-block paths.
     #[cfg(target_arch = "x86_64")]
     #[test]
-    #[allow(unsafe_code)] // calls the `unsafe` kernels directly
     fn x86_kernels_match_portable() {
-        use crate::cpu;
-        type Kernel = unsafe fn(&mut [u64; 8], &[u8]);
-        let kernels: [(&str, bool, Kernel); 2] = [
+        use crate::cpu::{Avx2Bmi, Avx2BmiVl};
+        type Kernel = alloc::boxed::Box<dyn Fn(&mut [u64; 8], &[u8])>;
+        let kernels: [(&str, Option<Kernel>); 2] = [
             (
                 "avx2",
-                cpu::avx2() && cpu::bmi1() && cpu::bmi2(),
-                x86::compress_blocks_avx2,
+                Avx2Bmi::detect().map(|cpu| -> Kernel {
+                    alloc::boxed::Box::new(move |h, d| cpu.compress512_blocks(h, d))
+                }),
             ),
             (
                 "avx512",
-                cpu::avx2() && cpu::avx512vl() && cpu::bmi1() && cpu::bmi2(),
-                x86::compress_blocks_avx512,
+                Avx2BmiVl::detect().map(|cpu| -> Kernel {
+                    alloc::boxed::Box::new(move |h, d| cpu.compress512_blocks(h, d))
+                }),
             ),
         ];
         let mut s = 0x0123_4567_89ab_cdefu64;
@@ -1027,12 +1045,12 @@ mod tests {
             s
         };
         let mut data = [0u8; 7 * 128];
-        for (name, supported, kernel) in kernels {
-            if !supported {
+        for (name, kernel) in kernels {
+            let Some(kernel) = kernel else {
                 #[cfg(feature = "std")]
                 std::eprintln!("sha512 {name}: SKIPPED (CPU lacks the features)");
                 continue;
-            }
+            };
             for round in 0..200 {
                 let mut iv = [0u64; 8];
                 iv.iter_mut().for_each(|w| *w = next());
@@ -1041,8 +1059,7 @@ mod tests {
                 let mut want = iv;
                 compress512_soft_blocks(&mut want, &data[..blocks * 128]);
                 let mut got = iv;
-                // SAFETY: the features were checked above.
-                unsafe { kernel(&mut got, &data[..blocks * 128]) };
+                kernel(&mut got, &data[..blocks * 128]);
                 assert_eq!(got, want, "sha512 {name}, {blocks} blocks");
             }
         }
@@ -1052,15 +1069,14 @@ mod tests {
     /// for every block. Runs only where the extension exists.
     #[cfg(all(feature = "std", target_arch = "aarch64"))]
     #[test]
-    #[allow(unsafe_code)] // calls the `unsafe` hardware backend directly
     fn sha512_hardware_matches_software() {
         // See the note in `sha1.rs`: report skip-vs-run so a green suite is not
         // mistaken for evidence that the hardware kernel ran. On x86 this is the
         // SHA512-extension path, which no CPU here can reach yet.
-        if !super::super::sha_hw::sha512_supported() {
+        let Some(cpu) = super::super::sha_hw::sha512() else {
             std::eprintln!("hw-sha512: SKIPPED (no hardware SHA-512 on this CPU)");
             return;
-        }
+        };
         std::eprintln!("hw-sha512: RUNNING against hardware backend");
         let mut s = 0x0123_4567_89ab_cdefu64;
         let mut next = || {
@@ -1084,8 +1100,7 @@ mod tests {
             let mut a = sw;
             let mut b = hw;
             compress512_soft(&mut a, &block);
-            // SAFETY: the `sha512_supported()` check above returned early.
-            unsafe { super::super::sha_hw::compress512(&mut b, &block) };
+            cpu.compress512(&mut b, &block);
             assert_eq!(a, b, "sha512 HW/soft mismatch");
         }
         // Dispatched digest must equal a pure-software digest of the same data.
