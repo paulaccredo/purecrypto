@@ -362,7 +362,20 @@ mod os_windows {
     // `kind = "raw-dylib"` synthesizes the import from the DLL directly: the
     // Windows SDK ships bcryptprimitives.dll but no import `.lib` for it (this is
     // the approach the `getrandom` crate uses for the same function).
-    #[link(name = "bcryptprimitives", kind = "raw-dylib")]
+    // 32-bit x86 needs the undecorated name, `ProcessPrng`, not
+    // `_ProcessPrng@8`, which the DLL does not export.
+    #[cfg_attr(
+        target_arch = "x86",
+        link(
+            name = "bcryptprimitives",
+            kind = "raw-dylib",
+            import_name_type = "undecorated"
+        )
+    )]
+    #[cfg_attr(
+        not(target_arch = "x86"),
+        link(name = "bcryptprimitives", kind = "raw-dylib")
+    )]
     unsafe extern "system" {
         fn ProcessPrng(data: *mut u8, len: usize) -> i32;
     }
