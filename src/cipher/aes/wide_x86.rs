@@ -43,9 +43,14 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-/// The widest kernel tier this CPU can run (see the module docs).
+/// A token of the widest kernel tier this CPU can run (see the module docs).
+/// Only the CPU probe makes one, so the kernels that take it are safe to call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Tier {
+pub(crate) struct Tier(Level);
+
+/// The kernel width of a [`Tier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
     Xmm = 1,
     Ymm = 2,
     Zmm = 3,
@@ -62,12 +67,12 @@ fn detect() -> Option<Tier> {
         return None;
     }
     if !(cpu::avx2() && cpu::vaes() && cpu::vpclmulqdq()) {
-        return Some(Tier::Xmm);
+        return Some(Tier(Level::Xmm));
     }
     if !(cpu::avx512f() && cpu::avx512bw()) {
-        return Some(Tier::Ymm);
+        return Some(Tier(Level::Ymm));
     }
-    Some(Tier::Zmm)
+    Some(Tier(Level::Zmm))
 }
 
 /// The kernel tier to use, `None` when even the 128-bit kernels cannot run
@@ -86,7 +91,7 @@ pub(crate) fn tier() -> Option<Tier> {
 /// single run. Thread-local, so parallel tests do not interfere.
 #[cfg(all(test, feature = "std"))]
 pub(crate) mod test_cap {
-    use super::Tier;
+    use super::{Level, Tier};
     use core::cell::Cell;
 
     std::thread_local! {
@@ -97,9 +102,9 @@ pub(crate) mod test_cap {
         let cap = CAP.with(Cell::get);
         match t? {
             _ if cap == 0 => None,
-            t if t as u8 <= cap => Some(t),
-            _ if cap == 1 => Some(Tier::Xmm),
-            _ => Some(Tier::Ymm),
+            t if t.0 as u8 <= cap => Some(t),
+            _ if cap == 1 => Some(Tier(Level::Xmm)),
+            _ => Some(Tier(Level::Ymm)),
         }
     }
 
@@ -112,7 +117,7 @@ pub(crate) mod test_cap {
             }
         }
         let _restore = Restore(CAP.with(Cell::get));
-        CAP.with(|c| c.set(cap.map_or(0, |t| t as u8)));
+        CAP.with(|c| c.set(cap.map_or(0, |t| t.0 as u8)));
         f()
     }
 
@@ -122,12 +127,12 @@ pub(crate) mod test_cap {
     pub(crate) fn caps(what: &str) -> std::vec::Vec<Option<Tier>> {
         let top = super::detect();
         let mut v = std::vec![None];
-        for t in [Tier::Xmm, Tier::Ymm, Tier::Zmm] {
+        for t in [Level::Xmm, Level::Ymm, Level::Zmm].map(Tier) {
             if top.is_some_and(|top| t <= top) {
-                std::eprintln!("{what}: RUNNING {t:?} tier vs portable");
+                std::eprintln!("{what}: RUNNING {:?} tier vs portable", t.0);
                 v.push(Some(t));
             } else {
-                std::eprintln!("{what}: SKIPPED {t:?} tier (not supported by this CPU)");
+                std::eprintln!("{what}: SKIPPED {:?} tier (not supported by this CPU)", t.0);
             }
         }
         v
@@ -1228,10 +1233,14 @@ unsafe fn table_from(k1: u128) -> HTable {
 /// the GCM product satisfies `ψ(a ⊗ b) = dot(ψ(a), ψ(b))`, so the table holds
 /// the POLYVAL powers of `ψ(H) = h·x` and `dot(rev(X), ψ(Hᵏ)) = rev(X ⊗ Hᵏ)`.
 ///
-/// # Safety
-/// Requires PCLMULQDQ and SSE2 (any [`Tier`]).
+#[inline]
+pub(crate) fn ghash_table(_t: Tier, h: u128) -> HTable {
+    // SAFETY: every tier includes PCLMULQDQ, SSE2 and SSSE3.
+    unsafe { ghash_table_clmul(h) }
+}
+
 #[target_feature(enable = "pclmulqdq,sse2,ssse3")]
-pub(crate) unsafe fn ghash_table(h: u128) -> HTable {
+unsafe fn ghash_table_clmul(h: u128) -> HTable {
     // mulX in POLYVAL's field: shift, and reduce by x¹²⁸ = x¹²⁷+x¹²⁶+x¹²¹+1.
     let hx = (h << 1) ^ (0u128.wrapping_sub(h >> 127) & 0xc200_0000_0000_0000_0000_0000_0000_0001);
     unsafe { table_from(hx) }
@@ -1477,13 +1486,13 @@ fn check<const NR: usize>(rk: &[u8], buf: &[u8]) {
 #[inline]
 pub(crate) fn ecb<const NR: usize, const DEC: bool>(t: Tier, rk: &[u8], buf: &mut [u8]) {
     check::<NR>(rk, buf);
-    // SAFETY: `t` came from `tier()`, so the CPU has that tier's features;
+    // SAFETY: `t` proves that the CPU has that tier's features;
     // `check` validated the schedule and the block granularity.
     unsafe {
-        match t {
-            Tier::Xmm => xmm::ecb::<NR, DEC>(rk, buf),
-            Tier::Ymm => ymm::ecb::<NR, DEC>(rk, buf),
-            Tier::Zmm => zmm::ecb::<NR, DEC>(rk, buf),
+        match t.0 {
+            Level::Xmm => xmm::ecb::<NR, DEC>(rk, buf),
+            Level::Ymm => ymm::ecb::<NR, DEC>(rk, buf),
+            Level::Zmm => zmm::ecb::<NR, DEC>(rk, buf),
         }
     }
 }
@@ -1499,10 +1508,10 @@ pub(crate) fn ctr<const NR: usize, const MODE: u8>(
     check::<NR>(rk, buf);
     // SAFETY: as in `ecb`.
     unsafe {
-        match t {
-            Tier::Xmm => xmm::ctr::<NR, MODE>(rk, c, buf),
-            Tier::Ymm => ymm::ctr::<NR, MODE>(rk, c, buf),
-            Tier::Zmm => zmm::ctr::<NR, MODE>(rk, c, buf),
+        match t.0 {
+            Level::Xmm => xmm::ctr::<NR, MODE>(rk, c, buf),
+            Level::Ymm => ymm::ctr::<NR, MODE>(rk, c, buf),
+            Level::Zmm => zmm::ctr::<NR, MODE>(rk, c, buf),
         }
     }
 }
@@ -1521,10 +1530,10 @@ pub(crate) fn cbc_decrypt<const NR: usize>(t: Tier, rk: &[u8], iv: &mut [u8; 16]
     check::<NR>(rk, buf);
     // SAFETY: as in `ecb`.
     unsafe {
-        match t {
-            Tier::Xmm => xmm::cbc_decrypt::<NR>(rk, iv, buf),
-            Tier::Ymm => ymm::cbc_decrypt::<NR>(rk, iv, buf),
-            Tier::Zmm => zmm::cbc_decrypt::<NR>(rk, iv, buf),
+        match t.0 {
+            Level::Xmm => xmm::cbc_decrypt::<NR>(rk, iv, buf),
+            Level::Ymm => ymm::cbc_decrypt::<NR>(rk, iv, buf),
+            Level::Zmm => zmm::cbc_decrypt::<NR>(rk, iv, buf),
         }
     }
 }
@@ -1535,12 +1544,12 @@ pub(crate) fn cbc_decrypt<const NR: usize>(t: Tier, rk: &[u8], iv: &mut [u8; 16]
 #[inline]
 pub(crate) fn hash_blocks<const REV: bool>(t: Tier, htab: &HTable, x: u128, data: &[u8]) -> u128 {
     assert!(data.len().is_multiple_of(16), "whole blocks only");
-    // SAFETY: `t` came from `tier()`; the length was checked.
+    // SAFETY: `t` proves the features; the length was checked.
     unsafe {
-        match t {
-            Tier::Xmm => xmm::ghash::<REV>(htab, x, data),
-            Tier::Ymm => ymm::ghash::<REV>(htab, x, data),
-            Tier::Zmm => zmm::ghash::<REV>(htab, x, data),
+        match t.0 {
+            Level::Xmm => xmm::ghash::<REV>(htab, x, data),
+            Level::Ymm => ymm::ghash::<REV>(htab, x, data),
+            Level::Zmm => zmm::ghash::<REV>(htab, x, data),
         }
     }
 }
@@ -1565,13 +1574,13 @@ pub(crate) fn gcm_crypt(
             check::<$nr>(rk, buf);
             // SAFETY: as in `ecb`.
             unsafe {
-                match (t, encrypt) {
-                    (Tier::Xmm, true) => xmm::gcm::<$nr, true>(rk, ctr, htab, x, buf),
-                    (Tier::Xmm, false) => xmm::gcm::<$nr, false>(rk, ctr, htab, x, buf),
-                    (Tier::Ymm, true) => ymm::gcm::<$nr, true>(rk, ctr, htab, x, buf),
-                    (Tier::Ymm, false) => ymm::gcm::<$nr, false>(rk, ctr, htab, x, buf),
-                    (Tier::Zmm, true) => zmm::gcm::<$nr, true>(rk, ctr, htab, x, buf),
-                    (Tier::Zmm, false) => zmm::gcm::<$nr, false>(rk, ctr, htab, x, buf),
+                match (t.0, encrypt) {
+                    (Level::Xmm, true) => xmm::gcm::<$nr, true>(rk, ctr, htab, x, buf),
+                    (Level::Xmm, false) => xmm::gcm::<$nr, false>(rk, ctr, htab, x, buf),
+                    (Level::Ymm, true) => ymm::gcm::<$nr, true>(rk, ctr, htab, x, buf),
+                    (Level::Ymm, false) => ymm::gcm::<$nr, false>(rk, ctr, htab, x, buf),
+                    (Level::Zmm, true) => zmm::gcm::<$nr, true>(rk, ctr, htab, x, buf),
+                    (Level::Zmm, false) => zmm::gcm::<$nr, false>(rk, ctr, htab, x, buf),
                 }
             }
         }};

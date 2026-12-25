@@ -102,7 +102,6 @@ type HTable = [u128; 8];
 
 impl<C: BlockCipher> Gcm<C> {
     /// Creates a GCM context, deriving the hash subkey from `cipher`.
-    #[allow(unsafe_code)]
     pub fn new(cipher: C) -> Self {
         let mut h = [0u8; 16];
         cipher.encrypt_block(&mut h);
@@ -111,8 +110,7 @@ impl<C: BlockCipher> Gcm<C> {
         let (ghash, hpow, tier) = {
             let tier = super::aes::wide_x86::tier();
             let hp = match tier {
-                // SAFETY: every tier includes PCLMULQDQ, SSE2 and SSSE3.
-                Some(_) => unsafe { super::aes::wide_x86::ghash_table(h) },
+                Some(t) => super::aes::wide_x86::ghash_table(t, h),
                 None => [0u128; super::aes::wide_x86::HTAB_LEN],
             };
             (tier.and_then(|_| crate::cpu::Ghash::detect()), hp, tier)
@@ -980,7 +978,6 @@ mod tests {
     /// are 8, 16 or 32 blocks) and a non-zero starting accumulator.
     #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
     #[test]
-    #[allow(unsafe_code)]
     fn wide_ghash_tiers_match_serial() {
         use crate::cipher::aes::wide_x86::{self, test_cap};
         let mut hb = [0u8; 16];
@@ -992,8 +989,7 @@ mod tests {
         counts.extend([127, 128, 129, 4096 + 9]);
         for cap in test_cap::caps("ghash") {
             let Some(t) = cap else { continue };
-            // SAFETY: `t` is a tier this CPU supports.
-            let table = unsafe { wide_x86::ghash_table(h) };
+            let table = wide_x86::ghash_table(t, h);
             for &n in &counts {
                 let blocks = &data[3..3 + 16 * n];
                 let x0 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128 ^ n as u128;
@@ -1017,14 +1013,12 @@ mod tests {
         use crate::cipher::{Aes192, Aes256};
         // `aes` is hardware-backed (for its schedule); its single-block path
         // is checked against the portable AES elsewhere.
-        #[allow(unsafe_code)]
         fn run<C: BlockCipher>(aes: &C, t: wide_x86::Tier) {
             let (rk, nr) = aes.hw_aes_schedule().expect("hardware AES backend");
             let mut hb = [0u8; 16];
             aes.encrypt_block(&mut hb);
             let h = u128::from_be_bytes(hb);
-            // SAFETY: `t` is a tier this CPU supports.
-            let table = unsafe { wide_x86::ghash_table(h) };
+            let table = wide_x86::ghash_table(t, h);
             for &lo in &[0xffff_ffffu32, 0xffff_fffe, 0xffff_fff0, 0xffff_ff00, 7] {
                 let ctr = 0x1111_2222_3333_4444_5555_6666_0000_0000u128 | lo as u128;
                 for &n in &[1usize, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 300] {
